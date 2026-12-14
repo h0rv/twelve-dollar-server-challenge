@@ -1,97 +1,73 @@
-"""HTTP transport. Each socket has one owner on a single TonIO worker."""
+"""Use TonIO's owned streams directly without another per-connection wrapper."""
 
 import os
 import socket
-import sys
 from contextlib import ExitStack, closing
 from typing import TYPE_CHECKING
 
 import goroutines as go
 import tonio.colored as t
+from tonio.colored.net.native import NativeIdlePool as IdlePool
+from tonio.colored.net.native import TcpLease as OwnedStream
+from tonio.colored.net.native import accept_batch
+from tonio.colored.net.owned import OwnedListener
 
 if TYPE_CHECKING:
     from server import Admission
 
 
-class Stream:
-    __slots__ = ("_io", "_sock")
+def park(stream: OwnedStream, pool: IdlePool) -> None:
+    if not pool.try_park(stream):
+        raise RuntimeError("pool exceeded admission budget")
 
-    def __init__(self, sock: socket.socket) -> None:
-        self._sock = sock
-        self._io: t.io.ScheduledIO | None = None
+
+async def accept(listener: OwnedListener, gate: Admission) -> None:
+    batch_limit = 1
+    while True:
+        await gate.room()
+        room = min(gate.limit - gate.active, gate.batch - gate.burst, batch_limit)
+        if room <= 0:
+            continue
         try:
-            sock.setblocking(False)
-        except BaseException:
-            sock.close()
-            raise
-
-    async def recv(self, size: int, /) -> bytes:
-        while True:
-            try:
-                return self._sock.recv(size)
-            except BlockingIOError:
-                pass
-            # Register only on the first wait. Arm before consuming readiness:
-            # an edge between EAGAIN and arm must cause a syscall retry.
-            if self._io is None:
-                self._io = t.io.register(self._sock.fileno())
-            if (waiter := self._io.arm_r()) is not None:
-                await waiter
-            self._io.consume_r()
-
-    async def send(self, data: bytes, /) -> int:
-        while True:
-            try:
-                return self._sock.send(data)
-            except BlockingIOError:
-                pass
-            if self._io is None:
-                self._io = t.io.register(self._sock.fileno())
-            if (waiter := self._io.arm_w()) is not None:
-                await waiter
-            self._io.consume_w()
-
-    def close(self) -> None:
+            streams = await accept_batch(listener, room)
+        except OSError as exc:
+            if exc.errno not in gate.retry_errors:
+                raise
+            await t.sleep(0.05)
+            continue
+        adopted = 0
         try:
-            if self._io is not None:
-                io, self._io = self._io, None
-                io.close()
+            for stream in streams:
+                await gate.room()
+                fallback = gate.try_inline_close(stream)
+                if fallback is None:
+                    gate.burst += 1
+                    stream.close()
+                else:
+                    gate.submit(stream, *fallback)
+                adopted += 1
         finally:
-            self._sock.close()
+            for stream in streams[adopted:]:
+                stream.close()
 
 
-async def accept(listener: socket.socket, gate: Admission) -> None:
-    with closing(t.io.register(listener.fileno())) as poll:
-        while True:
-            try:
-                sock, _ = listener.accept()
-            except BlockingIOError:
-                if (waiter := poll.arm_r()) is not None:
-                    await waiter
-                poll.consume_r()
-            except ConnectionAbortedError:
-                continue
-            except OSError as exc:
-                if exc.errno not in gate.retry_errors:
-                    raise
-                await t.sleep(0.05)
-            else:
-                # Each listener can hold one socket while waiting for a slot.
-                # Never reserve a slot while waiting for a new connection.
-                try:
-                    await gate.room()
-                except BaseException:
-                    sock.close()
-                    raise
-                gate.submit(Stream(sock))
-                del sock
+async def dispatch_idle(gate: Admission, pool: IdlePool) -> None:
+    while True:
+        streams = await pool.ready(gate.batch)
+        adopted = 0
+        try:
+            for stream in streams:
+                adopted += 1
+                gate.resume_idle(stream)
+        finally:
+            for stream in streams[adopted:]:
+                stream.close()
+                gate.server.connections -= 1
+                gate.release()
+        await t.sleep(0)
 
 
-async def listen(gate: Admission, *, listeners: int = 8) -> None:
-    if listeners < 1:
-        raise ValueError("expected a positive listener count")
-    if sys.platform != "linux":
-        listeners = 1
+async def listen(gate: Admission, *, listeners: int) -> None:
     address = (os.environ["HOST"], int(os.environ["PORT"]))
     with ExitStack() as stack:
         sockets = []
@@ -99,13 +75,16 @@ async def listen(gate: Admission, *, listeners: int = 8) -> None:
             listener = stack.enter_context(socket.socket())
             listener.setblocking(False)
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            if listeners > 1:
-                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-            if sys.platform == "linux":
-                listener.setsockopt(socket.IPPROTO_TCP, socket.TCP_DEFER_ACCEPT, 2)
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            listener.setsockopt(socket.IPPROTO_TCP, socket.TCP_DEFER_ACCEPT, 2)
             await t.spawn_blocking(listener.bind, address)
             sockets.append(listener)
+        gate.idle = stack.enter_context(IdlePool(gate.limit))
         async with go.ErrGroup() as group:
+            group.go(dispatch_idle(gate, gate.idle))
             for listener in sockets:
                 listener.listen(4096)
-                group.go(accept(listener, gate))
+                owned = stack.enter_context(
+                    closing(OwnedListener._from_socket(listener))
+                )
+                group.go(accept(owned, gate))

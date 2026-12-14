@@ -2,7 +2,7 @@
 
 This server speaks HTTP/1.1 directly, without Nginx. It runs on free threaded CPython 3.15.3 with the GIL disabled. I wrote the HTTP parser, request handlers, JWT checks and write queue in Python. The server uses SQLite 3.55.0 through the standard library `sqlite3` driver.
 
-I wrote [goroutines](https://github.com/h0rv/python-goroutines) to try Go's approach to concurrency in Python. Each connection gets a coroutine so it can wait for data without holding up other connections. The build pins goroutines 0.1.0 and [a fork of TonIO 0.10.7](https://github.com/h0rv/tonio/tree/846d814e584307247f022cc481ee71de2545aecc). TonIO uses Rust to schedule coroutines and watch sockets and timers.
+The build uses uv to install [goroutines 0.2.0rc2.dev1](https://github.com/h0rv/python-goroutines/tree/26e5e54fe73eb2cbef7d75be60b47b8b7fd7e4d8) and [a fork of TonIO 0.10.7](https://github.com/h0rv/tonio/tree/d294ca02cce88e06cf8332ca53676518a486d4e7) from pinned Git commits. TonIO uses Rust to schedule coroutines, manage timers and own TCP sockets. Its Linux transport accepts clients, reads and writes bytes, and watches idle sockets with epoll. It does not parse HTTP or run application logic.
 
 ## How it works
 
@@ -10,7 +10,9 @@ The box has one CPU, so I use one application worker in one process. The main th
 
 In `streams.py`, the worker tries to read or write on a nonblocking socket first. It registers the socket with TonIO only if it has to wait. Eight Linux listeners share the same port with `SO_REUSEPORT`. Each has its own queue for incoming connections. `TCP_DEFER_ACCEPT` lets Linux wait for request data before waking the worker.
 
-In `server.py`, the worker starts each connection with `go.detach`. It gives other coroutines a turn after 64 accepts or 16 consecutive requests on one connection. Above 50,000 open connections the server sends `Connection: close` with completed replies. At 60,000 active handlers the listeners wait for space. This leaves room under the file descriptor limit. The parser supports `Content-Length`, but not chunked request bodies.
+The worker accepts one socket at a time. It can handle a complete GET immediately and send the header and body together. It uses `go.detach` when a request needs more data, a write must wait for a commit, or a reply cannot be sent immediately. An idle connection goes back to TonIO instead of keeping a waiting coroutine. The worker gives other coroutines a turn after 64 accepts or 16 consecutive requests on one connection.
+
+At 50,000 retained connections the server normally closes new connections after replying. Existing clients can keep using their sockets. At 60,000 admitted connections the listeners wait for space. This leaves room under the file descriptor limit. The parser supports `Content-Length`, but not chunked request bodies.
 
 Each read queries SQLite for current data. SQLite builds the JSON for each post and joins the 20 newest posts in order. Python reads the result as bytes, so it does not have to decode and encode the same JSON. The server keeps no responses or query results between requests. It verifies the signature and expiration of every bearer token on a write.
 
