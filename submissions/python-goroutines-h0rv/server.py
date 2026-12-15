@@ -1,5 +1,3 @@
-"""Single worker HTTP/1.1 feed server for the SQLite challenge."""
-
 import binascii
 import hmac
 import json
