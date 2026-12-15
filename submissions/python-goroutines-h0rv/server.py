@@ -20,7 +20,7 @@ POST = """json_object('id',p.id,'body',p.body,'created_at',p.created_at,
                       'author',u.username,'like_count',
                       (SELECT count(*) FROM likes WHERE post_id=p.id))"""
 SOURCE = "FROM posts p JOIN users u ON u.id=p.user_id"
-# Each item is already valid JSON. Do not parse it a second time just to join it.
+# Join JSON objects without parsing them again.
 FEED = f"""SELECT '{{"posts":[' || coalesce(group_concat(item), '') || ']}}' FROM (
     SELECT {POST} AS item {SOURCE} ORDER BY p.created_at DESC,p.id DESC LIMIT 20)"""
 ONE = f"SELECT json_object('post',{POST}) {SOURCE} WHERE p.id=?"
@@ -38,8 +38,7 @@ UNAUTHORIZED = b"HTTP/1.1 401 Unauthorized" + HEADER
 INTERNAL = b"HTTP/1.1 500 Internal Server Error" + HEADER
 UNAVAILABLE = b"HTTP/1.1 503 Service Unavailable" + HEADER
 END = b"\r\n\r\n"
-# Leave room for new arrivals under the challenge's 65,535 descriptor limit.
-KEEP_ALIVE_LIMIT = 50_000
+KEEP_ALIVE_LIMIT = 50_000  # Leave room for new sockets under the 65,535 descriptor limit.
 
 
 type Reply = tuple[bytes, bytes]
@@ -69,11 +68,7 @@ parse_json = json.JSONDecoder(parse_constant=reject_constant).decode
 
 def decode(segment: bytes) -> bytes:
     return binascii.a2b_base64(
-        segment,
-        alphabet=binascii.URLSAFE_BASE64_ALPHABET,
-        strict_mode=True,
-        padded=False,
-        canonical=True,
+        segment, alphabet=binascii.URLSAFE_BASE64_ALPHABET, strict_mode=True, padded=False, canonical=True
     )
 
 
@@ -87,11 +82,7 @@ def authenticate(auth: bytes) -> User | Reply:
             raise ValueError("signature")
         meta: object = parse_json(decode(header).decode())
         payload: object = parse_json(decode(claims).decode())
-        if (
-            not isinstance(meta, dict)
-            or meta.get("alg") != "HS256"
-            or not isinstance(payload, dict)
-        ):
+        if not isinstance(meta, dict) or meta.get("alg") != "HS256" or not isinstance(payload, dict):
             raise ValueError("token")
         exp: object = payload.get("exp")
         if not isinstance(exp, (int, float)) or not math.isfinite(exp) or exp <= time.time():
@@ -151,11 +142,10 @@ def health(db: sqlite3.Cursor) -> Reply:
 
 
 def post_segment(path: bytes, suffix: bytes = b"") -> bytes | None:
-    # An empty segment is an invalid ID. An extra slash means no route matched.
     prefix = b"/posts/"
     if not path.startswith(prefix) or not path.endswith(suffix):
         return None
-    segment = path[len(prefix) : len(path) - len(suffix)]
+    segment = path[len(prefix) : len(path) - len(suffix)]  # Empty ID: 400. Extra slash: 404.
     return None if b"/" in segment else segment
 
 
@@ -192,15 +182,11 @@ def write(db: sqlite3.Cursor, command: NewPost | Like) -> Reply:
         (row,) = db.execute(CREATE, (user.uid, body, user.name)).fetchall()
         return CREATED, row[0]
     inserted = db.execute(LIKE, command).rowcount
-    if (
-        not inserted
-        and not db.execute("SELECT 1 FROM posts WHERE id=?", (command.post,)).fetchone()
-    ):
+    if not inserted and not db.execute("SELECT 1 FROM posts WHERE id=?", (command.post,)).fetchone():
         return error(NOT_FOUND, "post not found")
     return (
         CREATED if inserted else OK,
-        b'{"liked":true,"already_liked":%s,"post_id":%d}'
-        % (b"false" if inserted else b"true", command.post),
+        b'{"liked":true,"already_liked":%s,"post_id":%d}' % (b"false" if inserted else b"true", command.post),
     )
 
 
@@ -242,7 +228,6 @@ def parse(head: bytes) -> tuple[bytes, bytes, int, bytes, bool]:
 
 
 def database() -> sqlite3.Cursor:
-    # A batch starts its transaction on the first insert and commits on context exit.
     db = sqlite3.connect(os.environ["SQLITE_PATH"], isolation_level="DEFERRED")
     db.text_factory = bytes
     db.executescript("""PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
@@ -256,8 +241,7 @@ type Command = NewPost | Like
 
 def commit(db: sqlite3.Cursor, commands: list[Command]) -> list[Reply]:
     replies: list[Reply] = []
-    # Commit before returning any replies. No other handler sees a partial batch.
-    with db.connection:
+    with db.connection:  # Commit before returning replies.
         for command in commands:
             try:
                 replies.append(write(db, command))
