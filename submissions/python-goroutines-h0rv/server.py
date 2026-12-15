@@ -7,11 +7,12 @@ import math
 import os
 import sqlite3
 import time
-from dataclasses import dataclass, field
+from contextlib import closing
+from dataclasses import dataclass
+from functools import partial
 from typing import NamedTuple
 
 import goroutines as go
-import tonio.colored as t
 
 START = time.monotonic()
 SECRET = os.environ["JWT_SECRET"].encode()
@@ -39,7 +40,6 @@ UNAVAILABLE = b"HTTP/1.1 503 Service Unavailable" + HEADER
 END = b"\r\n\r\n"
 # Leave room for new arrivals under the challenge's 65,535 descriptor limit.
 KEEP_ALIVE_LIMIT = 50_000
-MAX_WRITES = 512
 
 
 type Reply = tuple[bytes, bytes]
@@ -257,85 +257,44 @@ def database() -> sqlite3.Cursor:
     return db.cursor()
 
 
-@dataclass(slots=True)
-class Batch:
-    done: t.Event
-    commands: list[NewPost | Like] = field(default_factory=list)
-    replies: list[Reply] = field(default_factory=list)
+type Command = NewPost | Like
 
-    def commit(self, db: sqlite3.Cursor) -> None:
-        staged: list[Reply] = []
-        # No await inside the transaction. A read can never see a partial batch.
-        with db.connection:
-            for command in self.commands:
-                try:
-                    staged.append(write(db, command))
-                except sqlite3.IntegrityError, UnicodeError:
-                    # A constraint failure aborts just this statement.
-                    staged.append(error(INTERNAL, "internal server error"))
-        self.replies = staged
+
+def commit(db: sqlite3.Cursor, commands: list[Command]) -> list[Reply]:
+    replies: list[Reply] = []
+    # Commit before returning any replies. No other handler sees a partial batch.
+    with db.connection:
+        for command in commands:
+            try:
+                replies.append(write(db, command))
+            except sqlite3.IntegrityError, UnicodeError:
+                replies.append(error(INTERNAL, "internal server error"))
+    return replies
 
 
 @dataclass(slots=True)
 class Server:
     db: sqlite3.Cursor
-    pending: Batch | None = None
+    writes: go.Batcher[Command, Reply]
     connections: int = 0
-    queued_writes: int = 0
-
-    async def submit(self, command: NewPost | Like) -> Reply:
-        # One worker owns the queue. Never acknowledge a write we could not admit.
-        if self.queued_writes >= MAX_WRITES:
-            return error(UNAVAILABLE, "write queue full")
-        batch = self.pending
-        if batch is None or len(batch.commands) >= 64:
-            self.pending = batch = Batch(t.Event())
-        slot = len(batch.commands)
-        batch.commands.append(command)
-        self.queued_writes += 1
-        if slot == 0:
-            try:
-                await t.sleep(0.001)
-                batch.commit(self.db)
-            finally:
-                self.queued_writes -= len(batch.commands)
-                if self.pending is batch:
-                    self.pending = None
-                batch.done.set()
-        else:
-            await batch.done.wait()
-        if not batch.replies:
-            return error(INTERNAL, "internal server error")
-        return batch.replies[slot]
 
     async def handle(self, conn: go.Connection) -> None:
         self.connections += 1
         keep_alive = self.connections <= KEEP_ALIVE_LIMIT
         try:
-            buf = b""
-            requests = 0
             while True:
-                while (end := buf.find(END)) < 0:
-                    if len(buf) > 16384 or not (chunk := await conn.recv(8192)):
-                        return
-                    buf += chunk
-                    del chunk
-                if end > 16384:
-                    return
-                method, url, length, auth, close = parse(buf[:end])
-                start = end + len(END)
-                while len(buf) < start + length:
-                    if not (chunk := await conn.recv(8192)):
-                        return
-                    buf += chunk
-                    del chunk
-                body, buf = buf[start : start + length], buf[start + length :]
+                method, url, length, auth, close = parse(
+                    await conn.read_until(END, limit=16384)
+                )
+                body = await conn.read_exactly(length)
                 try:
                     result = dispatch(
                         self.db, method, url.partition(b"?")[0], auth, body
                     )
                     if isinstance(result, (NewPost, Like)):
-                        result = await self.submit(result)
+                        result = await self.writes.submit(result)
+                except go.BatchFull:
+                    result = error(UNAVAILABLE, "write queue full")
                 except sqlite3.Error, UnicodeError:
                     result = error(INTERNAL, "internal server error")
                 close = close or not keep_alive
@@ -343,24 +302,25 @@ class Server:
                 del auth, result, body
                 if close:
                     return
-                requests += 1
-                if requests == 16:
-                    requests = 0
-                    await t.sleep(0)
-        except OSError, ValueError:
+        except EOFError, OSError, ValueError:
             return
         finally:
             self.connections -= 1
 
 
 async def main() -> None:
-    server = Server(database())
-    try:
-        await go.serve(
-            os.environ["HOST"], int(os.environ["PORT"]), server.handle, limit=60_000
-        )
-    finally:
-        server.db.connection.close()
+    db = database()
+    with closing(db.connection):
+        async with go.Batcher[Command, Reply](
+            partial(commit, db), size=64, delay=0.001, capacity=512, inline=True
+        ) as writes:
+            await go.serve(
+                os.environ["HOST"],
+                int(os.environ["PORT"]),
+                Server(db, writes).handle,
+                limit=60_000,
+                read_yield_every=16,
+            )
 
 
 if __name__ == "__main__":
