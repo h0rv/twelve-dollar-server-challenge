@@ -94,11 +94,7 @@ def authenticate(auth: bytes) -> User | Reply:
         ):
             raise ValueError("token")
         exp: object = payload.get("exp")
-        if (
-            not isinstance(exp, (int, float))
-            or not math.isfinite(exp)
-            or exp <= time.time()
-        ):
+        if not isinstance(exp, (int, float)) or not math.isfinite(exp) or exp <= time.time():
             raise ValueError("expired")
     except ValueError, OverflowError, RecursionError:
         return error(UNAUTHORIZED, "invalid or expired token")
@@ -144,50 +140,50 @@ def post_id(raw: bytes) -> int | None:
     return int(digits) if len(digits) <= 16 and digits.isdigit() else None
 
 
+def health(db: sqlite3.Cursor) -> Reply:
+    try:
+        db.execute("SELECT 1").fetchone()
+    except sqlite3.Error as exc:
+        status = {"status": "degraded", "db": "unreachable", "error": str(exc)}
+        return UNAVAILABLE, json.dumps(status, separators=(",", ":")).encode()
+    uptime = int(time.monotonic() - START)
+    return OK, b'{"status":"ok","db":"ok","uptime_s":%d}' % uptime
+
+
+def post_segment(path: bytes, suffix: bytes = b"") -> bytes | None:
+    # An empty segment is an invalid ID. An extra slash means no route matched.
+    prefix = b"/posts/"
+    if not path.startswith(prefix) or not path.endswith(suffix):
+        return None
+    segment = path[len(prefix) : len(path) - len(suffix)]
+    return None if b"/" in segment else segment
+
+
 def dispatch(
     db: sqlite3.Cursor, method: bytes, path: bytes, auth: bytes, body: bytes
 ) -> Reply | NewPost | Like:
-    if method == b"GET":
-        if path == b"/feed":
+    match method, path:
+        case b"GET", b"/feed":
             return OK, db.execute(FEED).fetchone()[0]
-        if path == b"/health":
-            try:
-                db.execute("SELECT 1").fetchone()
-            except sqlite3.Error as exc:
-                return (
-                    UNAVAILABLE,
-                    json.dumps(
-                        {"status": "degraded", "db": "unreachable", "error": str(exc)},
-                        separators=(",", ":"),
-                    ).encode(),
-                )
-            return (
-                OK,
-                b'{"status":"ok","db":"ok","uptime_s":%d}'
-                % int(time.monotonic() - START),
-            )
-        if path.startswith(b"/posts/") and b"/" not in (key := path[7:]):
-            if (post := post_id(key)) is None:
+        case b"GET", b"/health":
+            return health(db)
+        case b"GET", _ if (raw := post_segment(path)) is not None:
+            if (post := post_id(raw)) is None:
                 return error(BAD, "invalid post id")
             row = db.execute(ONE, (post,)).fetchone()
             return (OK, row[0]) if row else error(NOT_FOUND, "post not found")
-    elif method == b"POST" and (
-        path == b"/posts"
-        or (
-            path.startswith(b"/posts/")
-            and path.endswith(b"/like")
-            and b"/" not in path[7:-5]
-        )
-    ):
-        user = authenticate(auth)
-        if not isinstance(user, User):
-            return user
-        if path == b"/posts":
-            return parse_post(user, body)
-        if (post := post_id(path[7:-5])) is None:
-            return error(BAD, "invalid post id")
-        return Like(user.uid, post)
-    return error(NOT_FOUND, "not found")
+        case b"POST", b"/posts":
+            user = authenticate(auth)
+            return parse_post(user, body) if isinstance(user, User) else user
+        case b"POST", _ if (raw := post_segment(path, b"/like")) is not None:
+            user = authenticate(auth)
+            if not isinstance(user, User):
+                return user
+            if (post := post_id(raw)) is None:
+                return error(BAD, "invalid post id")
+            return Like(user.uid, post)
+        case _:
+            return error(NOT_FOUND, "not found")
 
 
 def write(db: sqlite3.Cursor, command: NewPost | Like) -> Reply:
@@ -241,9 +237,7 @@ def parse(head: bytes) -> tuple[bytes, bytes, int, bytes, bool]:
         elif key == b"authorization":
             auth = value.strip()
         elif key == b"connection":
-            close = close or any(
-                v.strip() == b"close" for v in value.lower().split(b",")
-            )
+            close = close or any(v.strip() == b"close" for v in value.lower().split(b","))
     return method, url, length, auth, close
 
 
@@ -276,36 +270,26 @@ def commit(db: sqlite3.Cursor, commands: list[Command]) -> list[Reply]:
 class Server:
     db: sqlite3.Cursor
     writes: go.Batcher[Command, Reply]
-    connections: int = 0
 
     async def handle(self, conn: go.Connection) -> None:
-        self.connections += 1
-        keep_alive = self.connections <= KEEP_ALIVE_LIMIT
         try:
             while True:
-                method, url, length, auth, close = parse(
-                    await conn.read_until(END, limit=16384)
-                )
+                method, url, length, auth, close = parse(await conn.read_until(END, limit=16384))
                 body = await conn.read_exactly(length)
                 try:
-                    result = dispatch(
-                        self.db, method, url.partition(b"?")[0], auth, body
-                    )
+                    result = dispatch(self.db, method, url.partition(b"?")[0], auth, body)
                     if isinstance(result, (NewPost, Like)):
                         result = await self.writes.submit(result)
                 except go.BatchFull:
                     result = error(UNAVAILABLE, "write queue full")
                 except sqlite3.Error, UnicodeError:
                     result = error(INTERNAL, "internal server error")
-                close = close or not keep_alive
+                close = close or not conn.reusable
                 await conn.send_all(frame(result, close=close))
-                del auth, result, body
-                if close:
+                if close or conn.park():
                     return
-        except EOFError, OSError, ValueError:
+        except OSError, ValueError:
             return
-        finally:
-            self.connections -= 1
 
 
 async def main() -> None:
@@ -319,6 +303,7 @@ async def main() -> None:
                 int(os.environ["PORT"]),
                 Server(db, writes).handle,
                 limit=60_000,
+                idle_limit=KEEP_ALIVE_LIMIT,
                 read_yield_every=16,
             )
 
