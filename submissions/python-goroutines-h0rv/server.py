@@ -1,7 +1,6 @@
 """Single worker HTTP/1.1 feed server for the SQLite challenge."""
 
 import binascii
-import errno
 import hmac
 import json
 import math
@@ -9,14 +8,11 @@ import os
 import sqlite3
 import sys
 import time
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import NamedTuple, Protocol
+from typing import NamedTuple
 
-from streams import park
-from tonio.colored.net.native import NativeIdlePool as IdlePool
-from tonio.colored.net.native import TcpLease as Connection
-from tonio.colored.net.native import recv, send_all
+import goroutines as go
+import tonio.colored as t
 
 START = time.monotonic()
 SECRET = os.environ["JWT_SECRET"].encode()
@@ -45,7 +41,6 @@ END = b"\r\n\r\n"
 # Leave room for new arrivals under the challenge's 65,535 descriptor limit.
 KEEP_ALIVE_LIMIT = 50_000
 MAX_WRITES = 512
-RETRY_ACCEPT = (errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM)
 
 
 type Reply = tuple[bytes, bytes]
@@ -55,19 +50,6 @@ def frame(reply: Reply, *, close: bool) -> bytes:
     status, body = reply
     end = b"\r\nConnection: close\r\n\r\n" if close else END
     return b"".join((status, str(len(body)).encode(), end, body))
-
-
-def write_reply(fd: Connection, reply: Reply, *, close: bool) -> bytes:
-    status, body = reply
-    end = b"\r\nConnection: close\r\n\r\n" if close else END
-    head = b"".join((status, str(len(body)).encode(), end))
-    try:
-        sent = fd.send_nowait(head, body)
-    except BlockingIOError:
-        sent = 0
-    if sent < len(head):
-        return head[sent:] + body
-    return body[sent - len(head) :]
 
 
 def error(status: bytes, message: str) -> Reply:
@@ -238,136 +220,6 @@ def write(db: sqlite3.Cursor, command: NewPost | Like) -> Reply:
     )
 
 
-class Signal(Protocol):
-    def wait(self) -> Awaitable[object]: ...
-    def set(self) -> bool | None: ...
-
-
-@dataclass(slots=True)
-class Batch:
-    done: Signal
-    commands: list[NewPost | Like] = field(default_factory=list)
-    replies: list[Reply] = field(default_factory=list)
-
-    def commit(self, db: sqlite3.Cursor) -> None:
-        staged: list[Reply] = []
-        # No await inside the transaction. A read can never see a partial batch.
-        with db.connection:
-            for command in self.commands:
-                try:
-                    staged.append(write(db, command))
-                except sqlite3.IntegrityError, UnicodeError:
-                    # A constraint failure aborts just this statement.
-                    staged.append(error(INTERNAL, "internal server error"))
-        self.replies = staged
-
-
-@dataclass(slots=True)
-class Server:
-    db: sqlite3.Cursor
-    event: Callable[[], Signal]
-    sleep: Callable[[float], Awaitable[None]]
-    pending: Batch | None = None
-    connections: int = 0
-    keep_alive_limit: int = KEEP_ALIVE_LIMIT
-    queued_writes: int = 0
-
-    async def submit(self, command: NewPost | Like) -> Reply:
-        # One worker owns the queue. Never acknowledge a write we could not admit.
-        if self.queued_writes >= MAX_WRITES:
-            return error(UNAVAILABLE, "write queue full")
-        batch = self.pending
-        if batch is None or len(batch.commands) >= 64:
-            self.pending = batch = Batch(self.event())
-        slot = len(batch.commands)
-        batch.commands.append(command)
-        self.queued_writes += 1
-        if slot == 0:
-            try:
-                await self.sleep(0.001)
-                batch.commit(self.db)
-            finally:
-                self.queued_writes -= len(batch.commands)
-                if self.pending is batch:
-                    self.pending = None
-                batch.done.set()
-        else:
-            await batch.done.wait()
-        if not batch.replies:
-            return error(INTERNAL, "internal server error")
-        return batch.replies[slot]
-
-
-async def handle(
-    conn: Connection,
-    server: Server,
-    buf: bytes = b"",
-    pending_close: bytes = b"",
-    *,
-    read_or_park: Callable[[], bytes | None] | None = None,
-    pending_keep: bytes = b"",
-    counted: bool = False,
-) -> None:
-    if not counted:
-        server.connections += 1
-    try:
-        if pending_close:
-            await send_all(conn, pending_close)
-            return
-        if pending_keep:
-            await send_all(conn, pending_keep)
-        requests = 0
-        while True:
-            if not buf:
-                chunk = (
-                    await recv(conn, 8192) if read_or_park is None else read_or_park()
-                )
-                if not chunk:
-                    return
-                buf = chunk
-                del chunk
-            while (end := buf.find(END)) < 0:
-                if len(buf) > 16384 or not (chunk := await recv(conn, 8192)):
-                    return
-                buf += chunk
-                del chunk
-            if end > 16384:
-                return
-            method, url, length, auth, close = parse(buf[:end])
-            start = end + 4
-            while len(buf) < start + length:
-                if not (chunk := await recv(conn, 8192)):
-                    return
-                buf += chunk
-                del chunk
-            body, buf = buf[start : start + length], buf[start + length :]
-            try:
-                result = dispatch(server.db, method, url.partition(b"?")[0], auth, body)
-                if isinstance(result, (NewPost, Like)):
-                    result = await server.submit(result)
-            except sqlite3.Error, UnicodeError:
-                result = error(INTERNAL, "internal server error")
-            # Apply keep-alive admission to new connections, not admitted ones.
-            close = close or (
-                not counted and server.connections > server.keep_alive_limit
-            )
-            data = frame(result, close=close)
-            del result, body, auth
-            await send_all(conn, data)
-            del data
-            if close:
-                return
-            requests += 1
-            if requests == 16:
-                requests = 0
-                await server.sleep(0)
-    except OSError, ValueError:
-        return
-    finally:
-        server.connections -= 1
-        conn.close()
-
-
 def parse(head: bytes) -> tuple[bytes, bytes, int, bytes, bool]:
     first, _, headers = head.partition(b"\r\n")
     method, url, version = first.split(b" ")
@@ -417,188 +269,111 @@ def database() -> sqlite3.Cursor:
     return db.cursor()
 
 
-class Admission:
-    """One worker shares a connection budget across all listening sockets."""
+@dataclass(slots=True)
+class Batch:
+    done: t.Event
+    commands: list[NewPost | Like] = field(default_factory=list)
+    replies: list[Reply] = field(default_factory=list)
 
-    retry_errors = RETRY_ACCEPT
+    def commit(self, db: sqlite3.Cursor) -> None:
+        staged: list[Reply] = []
+        # No await inside the transaction. A read can never see a partial batch.
+        with db.connection:
+            for command in self.commands:
+                try:
+                    staged.append(write(db, command))
+                except sqlite3.IntegrityError, UnicodeError:
+                    # A constraint failure aborts just this statement.
+                    staged.append(error(INTERNAL, "internal server error"))
+        self.replies = staged
 
-    def __init__(self, server: Server, *, batch: int, limit: int) -> None:
-        import goroutines as go
-        import tonio.colored as t
 
-        if batch < 1 or limit <= server.keep_alive_limit:
-            raise ValueError("leave room above the keep-alive limit")
-        self.server = server
-        self.batch = batch
-        self.limit = limit
-        self.active = 0
-        self.burst = 0
-        self.ready = t.Event()
-        self.launch = go.detach
-        self.idle: IdlePool | None = None
+@dataclass(slots=True)
+class Server:
+    db: sqlite3.Cursor
+    pending: Batch | None = None
+    connections: int = 0
+    queued_writes: int = 0
 
-    async def room(self) -> None:
-        if self.burst >= self.batch:
-            self.burst = 0
-            await self.server.sleep(0)
-        while self.active >= self.limit:
-            await self.ready.wait()
-
-    def try_inline_close(self, fd: Connection) -> tuple[bytes, bytes] | None:
-        try:
-            buf = fd.recv_nowait(8192)
-        except BlockingIOError:
-            return b"", b""
-        except OSError:
-            return None
-        if not buf:
-            return None
-        end = buf.find(END)
-        if end < 0 or not buf.startswith(b"GET "):
-            return buf, b""
-        try:
-            method, url, length, auth, close = parse(buf[:end])
-            if length or not (
-                close or self.server.connections >= self.server.keep_alive_limit
-            ):
-                return buf, b""
+    async def submit(self, command: NewPost | Like) -> Reply:
+        # One worker owns the queue. Never acknowledge a write we could not admit.
+        if self.queued_writes >= MAX_WRITES:
+            return error(UNAVAILABLE, "write queue full")
+        batch = self.pending
+        if batch is None or len(batch.commands) >= 64:
+            self.pending = batch = Batch(t.Event())
+        slot = len(batch.commands)
+        batch.commands.append(command)
+        self.queued_writes += 1
+        if slot == 0:
             try:
-                result = dispatch(
-                    self.server.db, method, url.partition(b"?")[0], auth, b""
-                )
-            except sqlite3.Error, UnicodeError:
-                result = error(INTERNAL, "internal server error")
-            assert not isinstance(result, (NewPost, Like))
-            if rest := write_reply(fd, result, close=True):
-                return b"", rest
-        except OSError, ValueError:
-            pass
-        return None
+                await t.sleep(0.001)
+                batch.commit(self.db)
+            finally:
+                self.queued_writes -= len(batch.commands)
+                if self.pending is batch:
+                    self.pending = None
+                batch.done.set()
+        else:
+            await batch.done.wait()
+        if not batch.replies:
+            return error(INTERNAL, "internal server error")
+        return batch.replies[slot]
 
-    def submit(
-        self,
-        conn: Connection,
-        buf: bytes = b"",
-        pending_close: bytes = b"",
-        *,
-        resumed: bool = False,
-        pending_keep: bytes = b"",
-    ) -> None:
-        if not resumed:
-            self.active += 1
-            self.burst += 1
-        task = self.serve(conn, buf, pending_close, pending_keep, resumed)
+    async def handle(self, conn: go.Connection) -> None:
+        self.connections += 1
+        keep_alive = self.connections <= KEEP_ALIVE_LIMIT
         try:
-            self.launch(task)
-        except BaseException:
-            task.close()
-            self.release()
-            if resumed:
-                self.server.connections -= 1
-            conn.close()
-            raise
-
-    def release(self) -> None:
-        self.active -= 1
-        if self.active == self.limit - 1:
-            ready, self.ready = self.ready, self.server.event()
-            ready.set()
-
-    async def serve(
-        self,
-        conn: Connection,
-        buf: bytes,
-        pending_close: bytes,
-        pending_keep: bytes,
-        resumed: bool,
-    ) -> None:
-        parked = False
-
-        def read_or_park() -> bytes | None:
-            nonlocal parked
-            assert self.idle is not None
-            try:
-                return conn.recv_nowait(8192)
-            except BlockingIOError:
-                pass
-            park(conn, self.idle)
-            parked = True
-            self.server.connections += 1
-            return None
-
-        try:
-            await handle(
-                conn,
-                self.server,
-                buf,
-                pending_close,
-                read_or_park=read_or_park if self.idle is not None else None,
-                pending_keep=pending_keep,
-                counted=resumed,
-            )
-        finally:
-            if not parked:
-                self.release()
-
-    def resume_idle(self, fd: Connection) -> None:
-        idle = self.idle
-        assert idle is not None
-        handed_off = False
-        try:
-            try:
-                buf = fd.recv_nowait(8192)
-            except BlockingIOError:
-                park(fd, idle)
-                handed_off = True
-                return
-            if not buf:
-                return
-            end = buf.find(END)
-            if end >= 0 and end + 4 == len(buf) and buf.startswith(b"GET "):
-                method, url, length, auth, close = parse(buf[:end])
-                if not length:
-                    try:
-                        result = dispatch(
-                            self.server.db, method, url.partition(b"?")[0], auth, b""
-                        )
-                    except sqlite3.Error, UnicodeError:
-                        result = error(INTERNAL, "internal server error")
-                    assert not isinstance(result, (NewPost, Like))
-                    if rest := write_reply(fd, result, close=close):
-                        handed_off = True
-                        self.submit(
-                            fd,
-                            pending_close=rest if close else b"",
-                            pending_keep=b"" if close else rest,
-                            resumed=True,
-                        )
-                    elif not close:
-                        park(fd, idle)
-                        handed_off = True
+            buf = b""
+            requests = 0
+            while True:
+                while (end := buf.find(END)) < 0:
+                    if len(buf) > 16384 or not (chunk := await conn.recv(8192)):
+                        return
+                    buf += chunk
+                    del chunk
+                if end > 16384:
                     return
-            handed_off = True
-            self.submit(fd, buf, resumed=True)
+                method, url, length, auth, close = parse(buf[:end])
+                start = end + len(END)
+                while len(buf) < start + length:
+                    if not (chunk := await conn.recv(8192)):
+                        return
+                    buf += chunk
+                    del chunk
+                body, buf = buf[start : start + length], buf[start + length :]
+                try:
+                    result = dispatch(
+                        self.db, method, url.partition(b"?")[0], auth, body
+                    )
+                    if isinstance(result, (NewPost, Like)):
+                        result = await self.submit(result)
+                except sqlite3.Error, UnicodeError:
+                    result = error(INTERNAL, "internal server error")
+                close = close or not keep_alive
+                await conn.send_all(frame(result, close=close))
+                del auth, result, body
+                if close:
+                    return
+                requests += 1
+                if requests == 16:
+                    requests = 0
+                    await t.sleep(0)
         except OSError, ValueError:
-            pass
+            return
         finally:
-            if not handed_off:
-                self.server.connections -= 1
-                self.release()
-                fd.close()
+            self.connections -= 1
 
 
-async def serve(*, accept_batch: int = 64, listeners: int = 8) -> None:
-    import tonio.colored as t
-    from streams import listen
-
-    server = Server(database(), t.Event, t.sleep, keep_alive_limit=KEEP_ALIVE_LIMIT)
-    await listen(
-        Admission(server, batch=accept_batch, limit=60_000),
-        listeners=listeners,
-    )
+async def main() -> None:
+    server = Server(database())
+    try:
+        await go.serve(
+            os.environ["HOST"], int(os.environ["PORT"]), server.handle, limit=60_000
+        )
+    finally:
+        server.db.connection.close()
 
 
 if __name__ == "__main__":
-    import goroutines as go
-
-    go.run(serve, threads=1, blocking_threads=1)
+    go.run(main, threads=1, blocking_threads=1)
