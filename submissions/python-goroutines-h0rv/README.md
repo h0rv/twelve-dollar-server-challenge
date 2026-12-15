@@ -1,6 +1,6 @@
 # Python with goroutines and TonIO
 
-This server speaks HTTP/1.1 directly, without Nginx. It runs on free threaded CPython 3.15.3 with the GIL disabled. I wrote the HTTP parser, request handlers, JWT checks and write queue in Python. The server uses SQLite 3.55.0 through the standard library `sqlite3` driver.
+This server speaks HTTP/1.1 directly on `0.0.0.0:80`, without Nginx. It runs on free threaded CPython 3.15.3 with the GIL disabled. I wrote the HTTP parser, request handlers, JWT checks and write queue in Python. The server uses SQLite 3.55.0 through the standard library `sqlite3` driver.
 
 The build uses uv to install [goroutines 0.2.0rc2.dev1](https://github.com/h0rv/python-goroutines/tree/26e5e54fe73eb2cbef7d75be60b47b8b7fd7e4d8) and [a fork of TonIO 0.10.7](https://github.com/h0rv/tonio/tree/d294ca02cce88e06cf8332ca53676518a486d4e7) from pinned Git commits. TonIO uses Rust to schedule coroutines, manage timers and own TCP sockets. Its Linux transport accepts clients, reads and writes bytes, and watches idle sockets with epoll. It does not parse HTTP or run application logic.
 
@@ -20,10 +20,14 @@ The first writer waits on a 1 ms timer so up to 64 writes can share a commit. Ea
 
 ## Run the checks
 
-On Ubuntu 24.04 x86_64, run these commands from the challenge root after generating the seed database. The installer downloads uv 0.13.15 and Rust 1.99.1. The build runs as a normal user and compiles TonIO from source.
+On Ubuntu 24.04 x86_64, run these commands from the challenge root. If you do not already have `seed/feed.db`, run `bash seed/make-seed.sh` first. The seed and test scripts need Node.js 18 or newer, sqlite3, curl, jq and openssl.
+
+The installer downloads uv 0.13.15 and Rust 1.99.1. The build runs as a normal user and compiles TonIO from source with one build job to limit memory use.
 
 ```sh
 d=submissions/python-goroutines-h0rv
 sudo bash "$d/install.sh"
 bash test/run.sh "$d"
 ```
+
+`test/run.sh` builds the server, starts it on `127.0.0.1:3000` with a fresh database, runs the checks and stops it. For the benchmark, `start.sh` runs in the foreground with the `HOST`, `PORT`, `SQLITE_PATH` and `JWT_SECRET` values from the challenge. It needs no other settings or services.
