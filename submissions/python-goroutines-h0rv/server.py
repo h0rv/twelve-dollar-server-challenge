@@ -6,7 +6,6 @@ import json
 import math
 import os
 import sqlite3
-import sys
 import time
 from dataclasses import dataclass, field
 from typing import NamedTuple
@@ -68,25 +67,14 @@ def reject_constant(value: str) -> None:
 parse_json = json.JSONDecoder(parse_constant=reject_constant).decode
 
 
-if sys.version_info >= (3, 15):
-
-    def decode(segment: bytes) -> bytes:
-        return binascii.a2b_base64(
-            segment,
-            alphabet=binascii.URLSAFE_BASE64_ALPHABET,
-            strict_mode=True,
-            padded=False,
-            canonical=True,
-        )
-else:
-    # On 3.14 the local controls must check canonical base64url by round trip.
-    import base64
-
-    def decode(segment: bytes) -> bytes:
-        raw = base64.urlsafe_b64decode(segment + b"=" * (-len(segment) % 4))
-        if base64.urlsafe_b64encode(raw).rstrip(b"=") != segment:
-            raise ValueError("invalid base64url")
-        return raw
+def decode(segment: bytes) -> bytes:
+    return binascii.a2b_base64(
+        segment,
+        alphabet=binascii.URLSAFE_BASE64_ALPHABET,
+        strict_mode=True,
+        padded=False,
+        canonical=True,
+    )
 
 
 def authenticate(auth: bytes) -> User | Reply:

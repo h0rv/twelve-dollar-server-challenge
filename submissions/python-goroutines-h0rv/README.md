@@ -1,6 +1,6 @@
 # Python with goroutines and TonIO
 
-This server speaks HTTP/1.1 directly on `0.0.0.0:80`, without Nginx. It runs on free threaded CPython 3.15.3 with the GIL disabled. I wrote the HTTP parser, request handlers, JWT checks and write queue in Python. The server uses SQLite 3.55.0 through the standard library `sqlite3` driver.
+This server speaks HTTP/1.1 directly on `0.0.0.0:80`, without Nginx. It requires free threaded CPython 3.15 or newer with the GIL disabled. The build pins 3.15.3t. I wrote the HTTP parser, request handlers, JWT checks and write queue in Python. The server uses SQLite 3.55.0 through the standard library `sqlite3` driver.
 
 The build uses uv to install [goroutines 0.2.0rc2.dev1](https://github.com/h0rv/python-goroutines/tree/26e5e54fe73eb2cbef7d75be60b47b8b7fd7e4d8) and [a fork of TonIO 0.10.7](https://github.com/h0rv/tonio/tree/d294ca02cce88e06cf8332ca53676518a486d4e7) from pinned Git commits. TonIO uses Rust to schedule coroutines, manage timers and watch sockets with epoll. This version uses the public `go.serve` API and TonIO's standard Python socket wrapper, not its experimental Rust TCP transport.
 
