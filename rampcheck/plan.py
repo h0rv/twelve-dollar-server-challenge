@@ -50,9 +50,10 @@ ALL = built("btree+later+kernel+kernel2")
 PYTHON = "python+later"
 READS = "btpin+bttail+btcopy+btdirect+btrekey"
 CODE = "hugetext+plaincall+prefetch"
+#: the full shape showed the same gap between v5 and the new version on every machine, in the ramp and in the hold
 jobs = [
-    *machines(6, "all", f"{ALL}+{PYTHON}", f"{ALL}+{READS}", f"{ALL}+{CODE}", f"{ALL}+{PYTHON}+{READS}+{CODE}", base=ALL),
-    *machines(2, "connect", f"{AGED}+defer", BEST + "+newest", f"{AGED}+reno"),
+    *machines(4, "total", f"{ALL}+{PYTHON}+{READS}+{CODE}", ALL.split(":")[0] + ":v5", base=ALL, shape="full"),
+    *machines(4, "parts", f"{ALL}+{PYTHON}", f"{ALL}+{READS}", f"{ALL}+plaincall", base=ALL, shape="full"),
 ]
 HERE = Path(__file__).parent
 ENTRY = HERE.parent / "submissions/python-goroutines-iouring-v5-h0rv"
