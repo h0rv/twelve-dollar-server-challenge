@@ -2,6 +2,7 @@ name: ramp check
 on:
   push:
     branches: [bench/ramp]
+    paths-ignore: ["rampcheck/probe/**", ".github/workflows/**"]
 permissions:
   contents: read
 

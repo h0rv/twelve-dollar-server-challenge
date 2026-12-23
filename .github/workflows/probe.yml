@@ -1,0 +1,25 @@
+name: kernel probe
+on:
+  push:
+    branches: [bench/ramp]
+    paths: ['rampcheck/probe/**']
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux 6.8, as on the box, and Linux 7.0
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          uname -r
+          sudo apt-get update -qq && sudo apt-get install -y -qq liburing-dev gcc >/dev/null
+          sudo sysctl -qw kernel.io_uring_disabled=0
+          gcc -O2 -Wall -o /tmp/pinned rampcheck/probe/pinned.c -luring
+          for idle in 0 1; do for multi in 0 1; do sudo timeout 100 /tmp/pinned $idle $multi || echo "failed: $?"; done; done
