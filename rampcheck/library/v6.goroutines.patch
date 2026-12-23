@@ -1,0 +1,803 @@
+diff --git a/src/goroutines/__init__.py b/src/goroutines/__init__.py
+index a1c2192..35623ff 100644
+--- a/src/goroutines/__init__.py
++++ b/src/goroutines/__init__.py
+@@ -4,7 +4,7 @@ import tonio.colored as _tonio
+ 
+ from ._channel import Chan, ChannelClosed
+ from ._groups import ErrGroup, WaitGroup
+-from ._http import serve_http
++from ._http import Later, serve_http
+ from ._net import Connection, serve
+ from ._pool import for_each
+ from ._runtime import Handle, block_on, go, offload, run
+@@ -21,6 +21,7 @@ __all__ = [
+     "Connection",
+     "ErrGroup",
+     "Handle",
++    "Later",
+     "WaitGroup",
+     "batch",
+     "block_on",
+diff --git a/src/goroutines/_http.py b/src/goroutines/_http.py
+index 42ebffb..e8028b6 100644
+--- a/src/goroutines/_http.py
++++ b/src/goroutines/_http.py
+@@ -1,6 +1,6 @@
+ import sys
+ import traceback
+-from collections.abc import Awaitable, Callable, Sequence
++from collections.abc import Awaitable, Callable, Generator, Sequence
+ from functools import partial
+ from typing import TYPE_CHECKING
+ 
+@@ -10,7 +10,7 @@ from tonio.http import Head, HeadError, HeadParser
+ from ._net import Backend, Connection, serve
+ 
+ if TYPE_CHECKING:
+-    from tonio.colored.net.uring import Transport
++    from tonio.colored.net.uring import HttpExchange, Transport
+ 
+ type Reply = tuple[bytes, bytes]
+ type HttpHandler = Callable[[Head, bytes], Reply | Awaitable[Reply]]
+@@ -25,6 +25,52 @@ _DRAIN_CHUNKS = 8
+ _YIELD_EVERY = 16
+ 
+ 
++class Later:
++    """A reply that a handler promises now and other code gives with set(), on the same thread.
++
++    On backend="uring" set() writes the reply itself, so the request needs no task while it
++    waits. That suits a handler that puts work in a batch and answers the whole batch at once.
++    It can also be awaited, which is how the epoll backend waits for it.
++    """
++
++    __slots__ = ("_close", "_connection", "_event", "_reply")
++
++    def __init__(self) -> None:
++        self._reply: Reply | None = None
++        self._connection: _Connection | HttpExchange | None = None
++        self._close = False
++        self._event: t.Event | None = None
++
++    def set(self, reply: Reply) -> None:
++        if self._reply is not None:
++            raise RuntimeError("this reply was already set")
++        self._reply = reply
++        connection = self._connection
++        if connection is not None:
++            self._connection = None
++            connection.answer(reply, self._close)
++        if self._event is not None:
++            self._event.set()
++
++    def _attach(self, connection: _Connection | HttpExchange, close: bool) -> None:
++        if self._reply is not None:
++            connection.answer(self._reply, close)
++        else:
++            self._connection = connection
++            self._close = close
++
++    def __await__(self) -> Generator[object, None, Reply]:
++        return self._wait().__await__()
++
++    async def _wait(self) -> Reply:
++        if self._reply is None:
++            if self._event is None:
++                self._event = t.Event()
++            await self._event.wait()
++        assert self._reply is not None
++        return self._reply
++
++
+ class _Config:
+     __slots__ = ("backlog", "drop", "handler", "parser", "refusal")
+ 
+@@ -43,6 +89,36 @@ class _Config:
+         self.backlog = backlog
+ 
+ 
++def _wait_for(
++    drop: tuple[type[BaseException], ...],
++    connection: _Connection | HttpExchange,
++    reply: Awaitable[Reply],
++    close: bool = False,
++) -> None:
++    if isinstance(reply, Later):
++        reply._attach(connection, close)
++    else:
++        t.spawn.without_tracking(_finish(drop, connection, reply, close))
++
++
++async def _finish(
++    drop: tuple[type[BaseException], ...],
++    connection: _Connection | HttpExchange,
++    work: Awaitable[Reply],
++    close: bool,
++) -> None:
++    try:
++        reply = await work
++    except drop:
++        connection.abort()
++        return
++    except Exception:
++        traceback.print_exc()
++        connection.abort()
++        return
++    connection.answer(reply, close)
++
++
+ class _Connection:
+     """One ring connection. Runs inside the ring's completion callbacks, with no coroutine of its own.
+ 
+@@ -64,19 +140,19 @@ class _Connection:
+         "transport",
+     )
+ 
+-    def __init__(self, config: _Config, transport: Transport) -> None:
++    def __init__(self, config: _Config, transport: Transport, busy: bool = False) -> None:
+         self.config = config
+         self.transport = transport
+         self.buf = b""
+         self.head: Head | None = None
+-        self.busy = False
++        self.busy = busy
+         self.stalled = False
+         self.paused = False
+         self.eof = False
+         self.lost = False
+         self.drains = -1
+         #: true only while no input, parsed head or reply is pending, so a whole request needs no other check
+-        self.plain = True
++        self.plain = not busy
+ 
+     def data_received(self, data: bytes) -> None:
+         if self.plain:
+@@ -96,10 +172,7 @@ class _Connection:
+                     if isinstance(reply, tuple):
+                         status, payload = reply
+                         return self.transport.write_http(status, payload, False)
+-                    self.plain = False
+-                    self.busy = True
+-                    t.spawn.without_tracking(self._finish(reply, False))
+-                    return
++                    return self._park(reply, False)
+                 self.head = head
+             self.plain = False
+         if self.drains >= 0:
+@@ -147,9 +220,7 @@ class _Connection:
+                 return self.transport.abort()
+             if not isinstance(reply, tuple):
+                 self.buf = buf
+-                self.busy = True
+-                t.spawn.without_tracking(self._finish(reply, close))
+-                return
++                return self._park(reply, close)
+             status, payload = reply
+             self.transport.write_http(status, payload, close)
+             if close:
+@@ -158,7 +229,7 @@ class _Connection:
+         self.plain = not buf and self.head is None and not self.stalled
+ 
+     def eof_received(self) -> bool:
+-        if self.busy or self.stalled:
++        if (self.busy or self.stalled) and self.drains < 0:
+             self.eof = True
+             return True
+         return False
+@@ -177,8 +248,14 @@ class _Connection:
+ 
+     def resume_writing(self) -> None:
+         self.stalled = False
+-        if not (self.lost or self.busy or self.drains >= 0):
++        if self.lost or self.busy:
++            return
++        if self.drains < 0:
+             self._run()
++        elif self.paused:
++            #: the connection closes when the client's input ends, so that input must be read
++            self.paused = False
++            self.transport.resume_reading()
+ 
+     def _run(self) -> None:
+         buf, self.buf = self.buf, b""
+@@ -199,30 +276,38 @@ class _Connection:
+         if self.eof:
+             self.transport.close()
+ 
+-    async def _finish(self, work: Awaitable[Reply], close: bool) -> None:
+-        try:
+-            status, payload = await work
+-        except self.config.drop:
+-            self.transport.abort()
+-            return
+-        except Exception:
+-            traceback.print_exc()
+-            self.transport.abort()
+-            return
++    def _park(self, reply: Awaitable[Reply], close: bool) -> None:
++        self.plain = False
++        self.busy = True
++        _wait_for(self.config.drop, self, reply, close)
++
++    def abort(self) -> None:
++        self.transport.abort()
++
++    def answer(self, reply: Reply, close: bool) -> None:
+         self.busy = False
+         if self.lost:
+             return
+-        self.transport.write_http(status, payload, close)
++        try:
++            status, payload = reply
++            self.transport.write_http(status, payload, close)
++        except Exception:
++            #: set() may be answering many connections in a row, and one bad reply must not stop the others
++            traceback.print_exc()
++            self.transport.abort()
++            return
+         if close:
+             self._close(self.buf)
+-            return
+-        self._run()
++        elif self.buf or self.paused or self.stalled or self.eof:
++            self._run()
++        else:
++            self.plain = True
+ 
+     def _close(self, buf: bytes) -> None:
+         self.plain = False
+         self.buf = b""
+         if buf:
+-            self.drains = 0
++            self._drain()
+         else:
+             self.transport.close()
+ 
+@@ -233,7 +318,13 @@ class _Connection:
+             self.paused = False
+             self.transport.resume_reading()
+         self.transport.write(self.config.refusal)
++        self._drain()
++
++    def _drain(self) -> None:
+         self.drains = 0
++        if self.eof:
++            #: the client's input has ended already, so nothing else would close the connection
++            self.transport.close()
+ 
+ 
+ async def _stream_loop(config: _Config, conn: Connection) -> None:
+@@ -308,6 +399,8 @@ async def _serve_ring(
+     wait_min: int,
+     wait_max: float | None,
+     lazy_rings: bool,
++    open_rings: bool,
++    newest_first: int,
+     cqe_budget: int,
+     resume_gap: int | None,
+ ) -> None:
+@@ -328,6 +421,8 @@ async def _serve_ring(
+             wait_min=wait_min,
+             wait_max=wait_max,
+             lazy_rings=lazy_rings,
++            open_rings=open_rings,
++            newest_first=newest_first,
+             cqe_budget=cqe_budget,
+         )
+     except OSError as exc:
+@@ -343,7 +438,15 @@ async def _serve_ring(
+         ring.close()
+         raise
+     try:
+-        ring.serve(sockets, partial(_Connection, config))
++        #: the ring answers whole requests itself, and makes a _Connection for a client that needs more
++        ring.serve_http(
++            sockets,
++            parser=config.parser,
++            handler=config.handler,
++            adopt=partial(_Connection, config),
++            park=partial(_wait_for, config.drop),
++            expected=config.drop,
++        )
+         await t.Event().wait()
+     finally:
+         #: the ring closes first so its connections end before the listening sockets go
+@@ -367,6 +470,8 @@ async def serve_http(
+     wait_min: int = 1,
+     wait_max: float | None = None,
+     lazy_rings: bool = False,
++    open_rings: bool = False,
++    newest_first: int = 0,
+     cqe_budget: int = 4096,
+     resume_gap: int | None = None,
+     headers: Sequence[str] = (),
+@@ -389,7 +494,8 @@ async def serve_http(
+     headers, without a trailing CRLF and without Content-Length. The library adds
+     Content-Length, adds Connection: close when the client asked for it or speaks HTTP/1.0,
+     and ends the head. A handler that returns a tuple costs no task and no suspension on
+-    backend="uring". An awaitable runs as one task, and the connection waits for it.
++    backend="uring". An awaitable runs as one task, and the connection waits for it. A Later
++    needs no task: whoever holds it calls set() with the reply.
+     Replies go out in request order. Bytes that arrive meanwhile are buffered, and reading
+     pauses past max_head + max_body.
+ 
+@@ -407,7 +513,10 @@ async def serve_http(
+     several completions, at most wait_max seconds. All three need backend="uring".
+ 
+     With lazy_rings=True the io_uring loop enters each extra ring at most once per pass
+-    and only when it has work. cqe_budget limits the number of completions taken from
++    and only when it has work. open_rings=True opens every ring that limit needs at startup
++    instead of while serving. newest_first=n answers at most n requests per pass, the latest
++    first, so that a server that falls behind still answers most clients quickly. A request
++    that has waited 8 seconds then gets every fourth answer. cqe_budget limits the number of completions taken from
+     each ring per pass. Lower it to give timers a turn sooner during bursts.
+ 
+     After reaching limit, the ring resumes accepting when at least resume_gap slots
+@@ -432,8 +541,10 @@ async def serve_http(
+     parser = HeadParser([*headers, "transfer-encoding"], max_head=max_head, max_content_length=max_body)
+     config = _Config(handler, parser, refusal, drop, max_head + max_body)
+     if backend == "epoll":
+-        if multishot or wait_min != 1 or wait_max is not None or lazy_rings:
+-            raise ValueError("multishot, wait_min, wait_max and lazy_rings need backend='uring'")
++        if multishot or wait_min != 1 or wait_max is not None or lazy_rings or open_rings or newest_first:
++            raise ValueError(
++                "multishot, wait_min, wait_max, lazy_rings, open_rings and newest_first need backend='uring'"
++            )
+         if idle_timeout is not None or direct or table_size is not None or listeners != 1:
+             raise ValueError("idle_timeout, direct, table_size and listeners need backend='uring'")
+         await serve(host, port, lambda conn: _stream_loop(config, conn), limit=limit)
+@@ -446,5 +557,5 @@ async def serve_http(
+         raise ValueError("table_size needs direct=True")
+     await _serve_ring(
+         host, port, config, limit, idle_timeout, direct, table_size, listeners, multishot, wait_min, wait_max,
+-        lazy_rings, cqe_budget, resume_gap,
++        lazy_rings, open_rings, newest_first, cqe_budget, resume_gap,
+     )
+diff --git a/tests/test_serve_http.py b/tests/test_serve_http.py
+index 71e5eab..2f8bb29 100644
+--- a/tests/test_serve_http.py
++++ b/tests/test_serve_http.py
+@@ -219,3 +219,56 @@ def test_a_dropped_exception_closes_without_a_reply(backend: _net.Backend) -> No
+         await t.spawn_blocking(client, port)
+ 
+     run(lambda: serving(backend, body, boom, drop=(ValueError,)))
++
++
++@pytest.mark.parametrize("backend", BACKENDS)
++def test_later_answers_a_batch_in_order_and_survives_a_lost_client(backend: _net.Backend) -> None:
++    waiting: list[tuple[go.Later, bytes]] = []
++
++    def handler(head: Head, body: bytes) -> tuple[bytes, bytes] | go.Later:
++        if not head.path.startswith(b"/later"):
++            return echo(head, body)
++        later = go.Later()
++        if head.path == b"/later/now":
++            later.set((OK, b"now"))
++        else:
++            waiting.append((later, head.path))
++        return later
++
++    async def answer(count: int) -> None:
++        while len(waiting) < count:
++            await t.sleep(0.001)
++        await t.sleep(0.05)
++        batch = waiting[:]
++        waiting.clear()
++        for later, path in batch:
++            later.set((OK, b"late" + path))
++
++    def client(port: int) -> None:
++        gone = connect(port)
++        gone.sendall(b"GET /later/gone HTTP/1.1\r\n\r\n")
++        gone.close()
++        with connect(port) as a, connect(port) as b:
++            a.sendall(
++                b"GET /later/a HTTP/1.1\r\n\r\nPOST /b HTTP/1.1\r\nContent-Length: 3\r\n\r\nxyz"
++                b"GET /later/now HTTP/1.1\r\n\r\nGET /c HTTP/1.1\r\nConnection: close\r\n\r\n"
++            )
++            b.sendall(b"GET /later/b HTTP/1.1\r\n\r\n")
++            rest = read_all(a)
++            assert rest.index(b"late/later/a") < rest.index(b"/b|xyz") < rest.index(b"\r\n\r\nnow") < rest.index(b"/c|")
++            assert read_until(b, b"late/later/b").endswith(b"late/later/b")
++            b.sendall(b"GET /d HTTP/1.1\r\n\r\n")
++            assert read_until(b, b"/d|").endswith(b"/d|")
++
++    async def body(port: int) -> None:
++        t.spawn.without_tracking(answer(3))
++        await t.spawn_blocking(client, port)
++
++    run(lambda: serving(backend, body, handler))
++
++
++def test_later_can_be_set_only_once() -> None:
++    later = go.Later()
++    later.set((OK, b""))
++    with pytest.raises(RuntimeError):
++        later.set((OK, b""))
+diff --git a/tests/test_serve_http_native.py b/tests/test_serve_http_native.py
+new file mode 100644
+index 0000000..79711ef
+--- /dev/null
++++ b/tests/test_serve_http_native.py
+@@ -0,0 +1,366 @@
++"""go.serve_http answered by the ring itself against the same server with a Python object per connection.
++
++Every test sends the same bytes to both and compares what comes back. Run this file alone::
++
++    python -m pytest --noconftest tests/test_serve_http_native.py
++"""
++
++import socket
++import sys
++import time
++from collections.abc import Awaitable, Callable, Sequence
++from concurrent.futures import ThreadPoolExecutor
++from typing import Any
++
++import pytest
++
++if sys.platform != "linux":
++    pytest.skip("io_uring is Linux only", allow_module_level=True)
++
++import tonio
++import tonio.colored as t
++from tonio.colored.net import uring
++from tonio.colored.net.uring import Uring, UringServer, ring_stats
++from tonio.http import Head
++
++try:
++    _runtime = tonio.runtime(current_thread=True, blocking_threadpool_size=16)
++except Exception as exc:
++    pytest.skip(f"needs its own runtime: {exc}", allow_module_level=True)
++
++import goroutines as go
++
++HOST = "127.0.0.1"
++OK = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain"
++REFUSAL = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope"
++BUSY = b"HTTP/1.1 503 Service Unavailable"
++CLIENTS = 32
++
++type Reply = tuple[bytes, bytes]
++#: what one client sends, piece by piece
++type Pieces = Sequence[bytes]
++
++
++class Dropped(Exception):
++    pass
++
++
++class PythonRing:
++    """A ring that gives every connection its Python object at once, instead of only when it needs one."""
++
++    def __init__(self, **options: Any) -> None:
++        self.ring = Uring(**options)
++
++    def serve_http(self, sockets: Sequence[socket.socket], *, adopt: Callable[[Any], Any], **_: Any) -> UringServer:
++        return self.ring.serve(sockets, adopt)
++
++    def close(self) -> None:
++        self.ring.close()
++
++
++async def after_a_while(reply: Reply, error: Exception | None = None) -> Reply:
++    await t.sleep(0.005)
++    if error is not None:
++        raise error
++    return reply
++
++
++async def set_later(later: go.Later, reply: Reply) -> None:
++    await t.sleep(0.005)
++    later.set(reply)
++
++
++def handler(head: Head, body: bytes) -> Reply | Awaitable[Reply]:
++    seen = b"|".join((head.method, head.target, body, *(value or b"-" for value in head.headers)))
++    match head.path:
++        case b"/task":
++            return after_a_while((OK, seen))
++        case b"/task/drop":
++            return after_a_while((OK, seen), Dropped())
++        case b"/task/error":
++            return after_a_while((OK, seen), ValueError("on purpose"))
++        case b"/later":
++            later = go.Later()
++            t.spawn.without_tracking(set_later(later, (OK, seen)))
++            return later
++        case b"/later/now":
++            later = go.Later()
++            later.set((OK, seen))
++            return later
++        case b"/later/bad":
++            later = go.Later()
++            t.spawn.without_tracking(set_later(later, (OK, None)))  # ty: ignore[invalid-argument-type]
++            return later
++        case b"/busy":
++            return BUSY, b""
++        case b"/drop":
++            raise Dropped
++        case b"/error":
++            raise ValueError("on purpose")
++        case b"/short":
++            return (OK,)  # ty: ignore[invalid-return-type]
++        case b"/big":
++            return OK, seen * 100_000
++    return OK, seen
++
++
++def get(path: str, *headers: str, version: str = "1.1") -> bytes:
++    return "\r\n".join((f"GET {path} HTTP/{version}", "Host: x", *headers, "", "")).encode()
++
++
++def post(path: str, body: str, *headers: str, version: str = "1.1") -> bytes:
++    head = (f"POST {path} HTTP/{version}", "Host: x", f"Content-Length: {len(body)}", *headers, "", "")
++    return ("\r\n".join(head) + body).encode()
++
++
++REQUESTS = {
++    "get": get("/a?b=c", "X-Name: one"),
++    "repeated header": get("/a", "X-Name: one", "X-Name: two"),
++    "post": post("/a", "hello"),
++    "empty post": post("/a", ""),
++    "body with get": b"GET /a HTTP/1.1\r\nContent-Length: 2\r\n\r\nhi",
++    "refused by the application": get("/busy"),
++    "task": post("/task", "hello"),
++    "later": post("/later", "hello"),
++    "later that is ready": post("/later/now", "hello"),
++    "two": get("/a") + get("/b"),
++    "mixed": get("/a") + post("/later", "one") + post("/b", "two") + get("/task") + post("/later/now", "x") + get("/c"),
++    "close": get("/a", "Connection: close"),
++    "close after later": post("/later", "hello", "Connection: close"),
++    "close after others": get("/a") + get("/task") + get("/b", "Connection: close"),
++    "1.0": get("/a", version="1.0"),
++    "1.0 with keep-alive": post("/a", "hello", "Connection: keep-alive", version="1.0"),
++    "malformed": b"NOT HTTP\r\n\r\n",
++    "malformed after a good one": get("/a") + b"NOT HTTP\r\n\r\n",
++    "malformed after later": post("/later", "hello") + b"NOT HTTP\r\n\r\n",
++    "chunked": b"POST /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
++    "both lengths": b"POST /a HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n0",
++    "two lengths": b"POST /a HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n0",
++    "body too large": b"POST /a HTTP/1.1\r\nContent-Length: 2049\r\n\r\n",
++    "head too large": get("/" + "a" * 600),
++    "dropped": get("/drop"),
++    "dropped in a task": get("/task/drop"),
++    "error": get("/error"),
++    "error in a task": get("/task/error"),
++    "bad reply": get("/short"),
++    "bad later": get("/later/bad"),
++}
++
++
++def read_all(c: socket.socket) -> bytes:
++    out = bytearray()
++    try:
++        while chunk := c.recv(65536):
++            out += chunk
++    except ConnectionResetError:
++        out += b"<reset>"
++    return bytes(out)
++
++
++def talk(port: int, pieces: Pieces, pause: float = 0.002) -> bytes:
++    """Send the pieces, end the input, and return everything that comes back."""
++    with socket.create_connection((HOST, port), timeout=20) as c:
++        c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
++        try:
++            for i, piece in enumerate(pieces):
++                if i:
++                    time.sleep(pause)
++                c.sendall(piece)
++            c.shutdown(socket.SHUT_WR)
++        except OSError:
++            #: the server closed first, and its reply is still to be read
++            pass
++        return read_all(c)
++
++
++def wait_for_server(port: int) -> None:
++    for _ in range(500):
++        try:
++            return socket.create_connection((HOST, port)).close()
++        except ConnectionRefusedError:
++            time.sleep(0.01)
++    raise AssertionError("server did not start")
++
++
++def serve[T](client: Callable[[int], T], idle_timeout: float | None = None) -> tuple[T, dict[str, int]]:
++    async def main() -> tuple[T, dict[str, int]]:
++        with socket.socket() as probe:
++            probe.bind((HOST, 0))
++            port = int(probe.getsockname()[1])
++        async with t.scope(immediate=True) as scope:
++            scope.spawn(
++                go.serve_http(
++                    HOST,
++                    port,
++                    handler,
++                    limit=64,
++                    backend="uring",
++                    idle_timeout=idle_timeout,
++                    headers=("x-name",),
++                    max_head=512,
++                    max_body=2048,
++                    refusal=REFUSAL,
++                    drop=(Dropped,),
++                )
++            )
++            try:
++                await t.spawn_blocking(wait_for_server, port)
++                result = await t.spawn_blocking(client, port)
++                return result, ring_stats()
++            finally:
++                scope.cancel()
++        raise AssertionError("unreachable")
++
++    return _runtime.run_until_complete(main())
++
++
++def both[T](
++    monkeypatch: pytest.MonkeyPatch, client: Callable[[int], T], idle_timeout: float | None = None
++) -> tuple[T, dict[str, int]]:
++    """Run the client against both servers, compare, and return the result with the native counters."""
++    with monkeypatch.context() as patch:
++        patch.setattr(uring, "Uring", PythonRing)
++        python, stats = serve(client, idle_timeout)
++    assert stats["http_direct"] == stats["http_adopted"] == 0
++    native, stats = serve(client, idle_timeout)
++    assert native == python
++    return native, stats
++
++
++def talk_all(conversations: Sequence[Pieces], pause: float = 0.002) -> Callable[[int], list[bytes]]:
++    def client(port: int) -> list[bytes]:
++        with ThreadPoolExecutor(CLIENTS) as pool:
++            return list(pool.map(lambda pieces: talk(port, pieces, pause), conversations))
++
++    return client
++
++
++def test_whole_requests_get_the_same_replies(monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
++    replies, stats = both(monkeypatch, talk_all([[request] for request in REQUESTS.values()]))
++    by_name = dict(zip(REQUESTS, replies, strict=True))
++    assert by_name["get"].endswith(b"\r\n\r\nGET|/a?b=c||one|-")
++    assert by_name["mixed"].count(b"HTTP/1.1 200 OK") == 6
++    assert by_name["malformed"] == by_name["chunked"] == by_name["head too large"] == REFUSAL
++    assert by_name["refused by the application"].startswith(BUSY)
++    assert by_name["dropped"] == by_name["error"] == b""
++    assert stats["http_direct"] > 10 and stats["http_adopted"] > 10
++    assert capfd.readouterr().err.count("ValueError: on purpose") == 4
++
++
++@pytest.mark.parametrize("name", REQUESTS)
++def test_requests_split_at_every_byte_get_the_same_replies(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
++    request = REQUESTS[name]
++    replies, stats = both(monkeypatch, talk_all([(request[:i], request[i:]) for i in range(1, len(request))]))
++    assert stats["http_adopted"] > 0
++    assert len(replies) == len(request) - 1
++
++
++@pytest.mark.parametrize("name", ["get", "post", "task", "later", "two", "close", "1.0", "malformed", "chunked", "dropped"])
++def test_one_byte_at_a_time_gets_the_same_replies(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
++    request = REQUESTS[name]
++    both(monkeypatch, talk_all([[request[i : i + 1] for i in range(len(request))]], 0.001))
++
++
++def test_requests_sent_one_after_another_get_the_same_replies(monkeypatch: pytest.MonkeyPatch) -> None:
++    """The pieces are whole requests, so some arrive while the reply before them is pending."""
++    names = ["get", "later", "post", "task", "later that is ready", "two", "get", "close"]
++    pieces = [REQUESTS[name] for name in names]
++    replies, _ = both(monkeypatch, lambda port: [talk(port, pieces, pause) for pause in (0.0, 0.001, 0.02)])
++    assert all(reply.count(b"HTTP/1.1 200 OK") == 9 for reply in replies)
++
++
++def test_a_client_that_waits_for_each_reply_never_needs_a_python_connection(monkeypatch: pytest.MonkeyPatch) -> None:
++    names = ["get", "later", "post", "task", "later that is ready", "refused by the application", "get"]
++
++    def client(port: int) -> list[bytes]:
++        replies = []
++        with socket.create_connection((HOST, port), timeout=20) as c:
++            for name in names:
++                c.sendall(REQUESTS[name])
++                time.sleep(0.05)
++                replies.append(c.recv(65536))
++        return replies
++
++    replies, stats = both(monkeypatch, client)
++    assert all(reply.startswith(b"HTTP/1.1 ") for reply in replies)
++    assert stats["http_direct"] == len(names) and stats["http_adopted"] == 0
++
++
++def test_a_slow_reader_of_big_replies_gets_all_of_them(monkeypatch: pytest.MonkeyPatch) -> None:
++    def client(port: int) -> bytes:
++        with socket.socket() as c:
++            c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
++            c.settimeout(20)
++            c.connect((HOST, port))
++            c.sendall(get("/big"))
++            time.sleep(0.05)
++            c.sendall(get("/big?2") + get("/a"))
++            time.sleep(0.05)
++            c.sendall(post("/later", "x") + get("/b", "Connection: close"))
++            time.sleep(0.1)
++            return read_all(c)
++
++    replies, stats = both(monkeypatch, client)
++    assert replies.count(b"HTTP/1.1 200 OK") == 5 and replies.endswith(b"GET|/b||-|-")
++    assert stats["http_adopted"] == 1
++
++
++@pytest.mark.parametrize("ends_first", [True, False])
++@pytest.mark.parametrize("last", [b"NOT HTTP\r\n\r\n", get("/a", "Connection: close") + b"more"])
++def test_a_connection_that_ends_behind_a_big_reply_closes(
++    monkeypatch: pytest.MonkeyPatch, last: bytes, ends_first: bool
++) -> None:
++    def client(port: int) -> bytes:
++        with socket.socket() as c:
++            c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
++            c.settimeout(10)
++            c.connect((HOST, port))
++            c.sendall(get("/big") + last)
++            if ends_first:
++                c.shutdown(socket.SHUT_WR)
++            time.sleep(0.1)
++            out = read_until_last_reply(c)
++            if not ends_first:
++                c.shutdown(socket.SHUT_WR)
++            return out + read_all(c)
++
++    replies, _ = both(monkeypatch, client)
++    assert replies.count(b"Connection: close") == 1
++
++
++def read_until_last_reply(c: socket.socket) -> bytes:
++    out = bytearray()
++    while not out.endswith((b"nope", b"GET|/a||-|-")) and (chunk := c.recv(65536)):
++        out += chunk
++    return bytes(out)
++
++
++def test_idle_clients_are_closed_in_the_same_way(monkeypatch: pytest.MonkeyPatch) -> None:
++    def client(port: int) -> list[bytes]:
++        seen = []
++        for sent in (b"", REQUESTS["get"], REQUESTS["later"], b"GET /a HT"):
++            with socket.create_connection((HOST, port), timeout=20) as c:
++                c.sendall(sent)
++                seen.append(read_all(c))
++        return seen
++
++    seen, stats = both(monkeypatch, client, idle_timeout=0.2)
++    assert seen[0] == seen[3] == b"" and stats["idle_closed"] == 4
++
++
++def test_more_input_than_the_backlog_waits_behind_a_pending_reply(monkeypatch: pytest.MonkeyPatch) -> None:
++    request = get("/task") + post("/a", "x" * 2000) * 20
++    replies, _ = both(monkeypatch, lambda port: talk(port, [request[i : i + 700] for i in range(0, len(request), 700)], 0.0))
++    assert replies.count(b"HTTP/1.1 200 OK") == 21
++
++
++def test_clients_that_leave_before_the_reply_harm_nobody(monkeypatch: pytest.MonkeyPatch) -> None:
++    def client(port: int) -> bytes:
++        for name in ("later", "task", "get", "bad later") * 5:
++            with socket.create_connection((HOST, port)) as c:
++                c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\x01\0\0\0\0\0\0\0")
++                c.sendall(REQUESTS[name])
++        time.sleep(0.05)
++        return talk(port, [REQUESTS["mixed"]])
++
++    both(monkeypatch, client)
+diff --git a/tests/test_serve_uring.py b/tests/test_serve_uring.py
+index 9631041..374f996 100644
+--- a/tests/test_serve_uring.py
++++ b/tests/test_serve_uring.py
+@@ -189,7 +189,8 @@ def test_reset_while_the_handler_sends_does_not_stop_serve(backend: _net.Backend
+     outcome: list[object] = []
+ 
+     async def handler(conn: go.Connection) -> None:
+-        await conn.recv(10)
++        if not await conn.recv(10):
++            return  # the client that only checks that the server still accepts
+         payload = b"x" * 65536
+         try:
+             for _ in range(20_000):

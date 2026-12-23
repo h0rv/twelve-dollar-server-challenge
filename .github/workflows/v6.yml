@@ -1,0 +1,49 @@
+name: v6 library tests
+on:
+  push:
+    branches: [bench/ramp]
+    paths: ['rampcheck/library/v6.*', '.github/workflows/v6.yml']
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    # Linux 6.8, as on the box
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # The version without the change shows which failures are old.
+        name: [before, v6]
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: ramp }
+      - shell: bash
+        run: |
+          set -o pipefail
+          git clone -q https://github.com/h0rv/tonio.git tonio && git -C tonio checkout -q c2c55827b27c2a5543df6fd1463ae24fcdd92a5e
+          git clone -q https://github.com/h0rv/python-goroutines.git gor && git -C gor checkout -q 662272a79592262bea97389b329cd6d3861709a9
+          if [ ${{ matrix.name }} = v6 ]; then
+              git -C tonio apply --index "$PWD/ramp/rampcheck/library/v6.tonio.patch"
+              git -C gor apply --index "$PWD/ramp/rampcheck/library/v6.goroutines.patch"
+          fi
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          export PATH="$HOME/.local/bin:$PATH"
+          uv venv -q --managed-python --python 3.15.3t .venv
+          . .venv/bin/activate
+          uv pip install -q 'maturin==1.16.0' 'pytest~=9.2' 'trustme~=1.2'
+          # A debug build, so that arithmetic overflow and debug assertions stop the tests.
+          (cd tonio && maturin develop --locked 2>&1 | tail -80)
+          uv pip install -q --no-deps ./gor
+          python -c 'import tonio.colored.net.uring, goroutines'
+          sudo sysctl -qw kernel.io_uring_disabled=0
+          ulimit -n 20000 || ulimit -n "$(ulimit -Hn)"
+          failed=0
+          for f in tonio/tests/colored/test_uring_net.py tonio/tests/colored/test_uring_http.py gor/tests/test_serve_http.py gor/tests/test_serve_http_native.py gor/tests/test_serve_uring.py; do
+              [ -f "$f" ] || continue
+              echo "== $f"
+              (cd "${f%%/*}" && timeout 600 python -m pytest -q --noconftest "${f#*/}" 2>&1 | tail -50) || failed=1
+          done
+          exit $failed

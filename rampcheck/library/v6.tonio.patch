@@ -1,0 +1,2139 @@
+diff --git a/src/http.rs b/src/http.rs
+index 20622fc..5c68bb9 100644
+--- a/src/http.rs
++++ b/src/http.rs
+@@ -79,13 +79,16 @@ pub struct Head {
+     #[pyo3(get)]
+     target: Py<PyBytes>,
+     #[pyo3(get)]
+-    minor_version: u8,
++    pub(crate) minor_version: u8,
+     #[pyo3(get)]
+-    keep_alive: bool,
++    pub(crate) keep_alive: bool,
+     #[pyo3(get)]
+-    content_length: Option<u64>,
++    pub(crate) content_length: Option<u64>,
+     #[pyo3(get)]
+-    size: usize,
++    pub(crate) size: usize,
++    // A transfer-encoding header was present. Only the io_uring driver asks.
++    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
++    pub(crate) chunked: bool,
+     #[pyo3(get)]
+     headers: Py<PyTuple>,
+     #[pyo3(get)]
+@@ -172,6 +175,10 @@ impl HeadParser {
+         let Some(data) = buf.as_bytes().get(start..) else {
+             return Err(PyValueError::new_err("start is past the end of buf"));
+         };
++        self.read_slice(py, data)
++    }
++
++    pub(crate) fn read_slice(&self, py: Python<'_>, data: &[u8]) -> PyResult<Option<Head>> {
+         let mut storage = [const { MaybeUninit::<Header<'_>>::uninit() }; MAX_HEADERS];
+         let mut request = Request::new(&mut []);
+         let size = match request.parse_with_uninit_headers(data, &mut storage[..self.max_headers]) {
+@@ -279,6 +286,7 @@ impl HeadParser {
+             keep_alive: !close && (minor_version == 1 || keep),
+             content_length,
+             size,
++            chunked: transfer_coding,
+             headers: values.unbind(),
+             all_headers,
+             query_at: target.iter().position(|&b| b == b'?'),
+diff --git a/src/uring/api.rs b/src/uring/api.rs
+index c254bba..65d494e 100644
+--- a/src/uring/api.rs
++++ b/src/uring/api.rs
+@@ -1,8 +1,71 @@
+ //! The Python surface: `Uring`, `Transport` and `UringServer`. Every object is a handle into
+ //! state that lives on the runtime thread, so none of them holds data of its own.
+ use super::*;
++use crate::http::HeadParser;
+ use stream::UringAcceptor;
+ 
++/// One HTTP/1 response as the bytes that go out.
++pub(super) fn frame<'py>(
++    py: Python<'py>,
++    status: &Bound<'_, PyBytes>,
++    payload: &Bound<'_, PyBytes>,
++    close: bool,
++) -> PyResult<Bound<'py, PyBytes>> {
++    let (status, body) = (status.as_bytes(), payload.as_bytes());
++    let mut decimal = [0u8; 20];
++    let mut n = body.len();
++    let mut at = decimal.len();
++    loop {
++        at -= 1;
++        decimal[at] = b'0' + (n % 10) as u8;
++        n /= 10;
++        if n == 0 {
++            break;
++        }
++    }
++    let tail: &[u8] = if close { b"\r\nConnection: close\r\n\r\n" } else { b"\r\n\r\n" };
++    let parts = [status, b"\r\nContent-Length: ", &decimal[at..], tail, body];
++    let size = parts.iter().try_fold(0usize, |sum, part| sum.checked_add(part.len()));
++    let size = size
++        .filter(|&n| n <= isize::MAX as usize)
++        .ok_or_else(|| PyValueError::new_err("HTTP response too large"))?;
++    PyBytes::new_with(py, size, |out| {
++        let mut start = 0;
++        for part in parts {
++            out[start..start + part.len()].copy_from_slice(part);
++            start += part.len();
++        }
++        Ok(())
++    })
++}
++
++/// Queue bytes on a connection. They are dropped if it is closing or gone.
++pub(super) fn queue(slot: u32, gn: u32, data: Py<PyBytes>) -> PyResult<()> {
++    // SAFETY: data is a live bytes object.
++    let len = unsafe { ffi::PyBytes_Size(data.as_ptr()) as usize };
++    if len == 0 {
++        return Ok(());
++    }
++    with(|r| {
++        if !r.conn_live(slot, gn) {
++            return;
++        }
++        let high = r.cfg.high_water;
++        let c = &mut r.conns[slot as usize];
++        if c.closing || c.dead {
++            return;
++        }
++        c.q.push_back(data);
++        c.qbytes += len;
++        let pause = c.qbytes > high && !c.paused_writes;
++        if pause {
++            c.paused_writes = true;
++            r.notes.push((slot, gn, Note::PauseWriting));
++        }
++        r.pump_send(slot);
++    })
++}
++
+ /// The write side of one accepted connection. Valid only on the runtime thread.
+ #[pyclass(frozen, module = "tonio._tonio")]
+ pub(crate) struct Transport {
+@@ -14,30 +77,8 @@ pub(crate) struct Transport {
+ impl Transport {
+     /// Queue bytes for sending. The entry is submitted at the end of the loop turn.
+     /// Writes after close are dropped, as in asyncio.
+-    fn write(&self, data: &Bound<'_, PyBytes>) -> PyResult<()> {
+-        let len = data.as_bytes().len();
+-        if len == 0 {
+-            return Ok(());
+-        }
+-        let data = data.clone().unbind();
+-        with(|r| {
+-            if !r.conn_live(self.slot, self.gn) {
+-                return;
+-            }
+-            let high = r.cfg.high_water;
+-            let c = &mut r.conns[self.slot as usize];
+-            if c.closing || c.dead {
+-                return;
+-            }
+-            c.q.push_back(data);
+-            c.qbytes += len;
+-            let pause = c.qbytes > high && !c.paused_writes;
+-            if pause {
+-                c.paused_writes = true;
+-                r.notes.push((self.slot, self.gn, Note::PauseWriting));
+-            }
+-            r.pump_send(self.slot);
+-        })
++    fn write(&self, data: Py<PyBytes>) -> PyResult<()> {
++        queue(self.slot, self.gn, data)
+     }
+ 
+     /// Queue one HTTP/1 response. The caller supplies the status line and headers without
+@@ -49,32 +90,7 @@ impl Transport {
+         payload: &Bound<'_, PyBytes>,
+         close: bool,
+     ) -> PyResult<()> {
+-        let (status, body) = (status.as_bytes(), payload.as_bytes());
+-        let mut decimal = [0u8; 20];
+-        let mut n = body.len();
+-        let mut at = decimal.len();
+-        loop {
+-            at -= 1;
+-            decimal[at] = b'0' + (n % 10) as u8;
+-            n /= 10;
+-            if n == 0 {
+-                break;
+-            }
+-        }
+-        let tail: &[u8] = if close { b"\r\nConnection: close\r\n\r\n" } else { b"\r\n\r\n" };
+-        let parts = [status, b"\r\nContent-Length: ", &decimal[at..], tail, body];
+-        let size = parts.iter().try_fold(0usize, |sum, part| sum.checked_add(part.len()));
+-        let size = size.filter(|&n| n <= isize::MAX as usize)
+-            .ok_or_else(|| PyValueError::new_err("HTTP response too large"))?;
+-        let frame = PyBytes::new_with(py, size, |out| {
+-            let mut start = 0;
+-            for part in parts {
+-                out[start..start + part.len()].copy_from_slice(part);
+-                start += part.len();
+-            }
+-            Ok(())
+-        })?;
+-        self.write(&frame)
++        queue(self.slot, self.gn, frame(py, status, payload, close)?.unbind())
+     }
+ 
+     /// Send what is queued, then close. Reading stops at once.
+@@ -124,16 +140,7 @@ impl Transport {
+             c.paused = true;
+             //: a multishot receive keeps producing data, so it has to be cancelled
+             if multishot && c.recv_armed && !c.cancel_sent {
+-                c.cancel_sent = true;
+-                c.inflight += 1;
+-                let (gn, slot) = (c.gn, self.slot);
+-                r.sqe(Sqe {
+-                    opcode: OP_ASYNC_CANCEL,
+-                    fd: -1,
+-                    addr: tag(T_RECV, gn, slot),
+-                    user_data: tag(T_CANCEL, gn, slot),
+-                    ..Default::default()
+-                });
++                r.cancel_recv(self.slot);
+             }
+         })
+     }
+@@ -193,7 +200,8 @@ impl Uring {
+         entries = 4096, cq_entries = 65536, buffers = 4096, buffer_size = 1024, multishot = false,
+         defer_taskrun = true, max_connections = 60_000, accept_depth = 64, headroom = 2048, resume_gap = None,
+         high_water = 262_144, low_water = 65_536, cqe_budget = 4096, wait_min = 1, wait_max = None, idle_timeout = None,
+-        direct = false, table_size = None, lazy_rings = false
++        direct = false, table_size = None, lazy_rings = false, renew_after = 32_768, open_rings = false,
++        newest_first = 0, overdue = 8.0
+     ))]
+     fn new(
+         py: Python<'_>,
+@@ -216,6 +224,10 @@ impl Uring {
+         direct: bool,
+         table_size: Option<u32>,
+         lazy_rings: bool,
++        renew_after: u32,
++        open_rings: bool,
++        newest_first: usize,
++        overdue: f64,
+     ) -> PyResult<Self> {
+         if active() {
+             return Err(PyRuntimeError::new_err("this thread already has an io_uring transport"));
+@@ -239,6 +251,9 @@ impl Uring {
+             PyRuntimeError::new_err("the io_uring transport needs the running current-thread runtime; call it from a coroutine")
+         })?;
+         let slots = max_connections + headroom;
++        let overdue = Duration::try_from_secs_f64(overdue)
++            .map_err(|_| PyValueError::new_err("overdue must be a number of seconds, zero or more"))?;
++        let bounded = wait_min > 1 && wait_max.is_some();
+         let (table, nrings) = if direct {
+             if !defer_taskrun {
+                 return Err(PyValueError::new_err(
+@@ -278,9 +293,13 @@ impl Uring {
+             buffers,
+             buffer_size,
+             table,
++            wakes: !bounded,
+         };
+-        //: more rings are opened when connections need them
+-        let rings = vec![RingState::open(&ring, direct, 0).map_err(io_err)?];
++        //: with open_rings all of them, otherwise more rings are opened when connections need them
++        let first = if open_rings { nrings as usize } else { 1 };
++        let rings = (0..first)
++            .map(|k| RingState::open(&ring, direct, k).map_err(io_err))
++            .collect::<PyResult<Vec<_>>>()?;
+         let cfg = Config {
+             multishot,
+             max_connections,
+@@ -296,6 +315,10 @@ impl Uring {
+                 Some(_) => return Err(PyValueError::new_err("wait_max must be a positive number of seconds")),
+             },
+             idle_timeout,
++            renew_after,
++            newest_first,
++            overdue,
++            count_waiting: bounded,
+             direct,
+             slots,
+             max_rings: nrings,
+@@ -317,11 +340,17 @@ impl Uring {
+             accept_probing: false,
+             ring_retry_at: None,
+             starved: Vec::new(),
++            ready: VecDeque::new(),
+             notes: Vec::new(),
+             graveyard: Vec::new(),
+             acceptors: Vec::new(),
+             now: Instant::now(),
+             sweep_at: idle_timeout.map(|t| Instant::now() + (t / 4).clamp(Duration::from_millis(5), Duration::from_secs(5))),
++            released: 0,
++            renew_due: 0,
++            epoch: 0,
++            renew_at: None,
++            https: Vec::new(),
+             stats: Stats::default(),
+         });
+         inner.arm_mio();
+@@ -333,39 +362,33 @@ impl Uring {
+     /// Accept on already listening sockets. `factory(transport)` returns the protocol.
+     fn serve(&self, sockets: &Bound<'_, PyAny>, factory: Py<PyAny>) -> PyResult<UringServer> {
+         let py = sockets.py();
+-        let mut listeners = Vec::new();
+-        for sock in sockets.try_iter()? {
+-            let sock = sock?;
+-            let fd: RawFd = sock.call_method0("fileno")?.extract()?;
+-            listeners.push(Listener {
+-                fd,
+-                _sock: sock.unbind(),
+-                kind: Kind::Proto(factory.clone_ref(py)),
+-                wanted: true,
+-                closed: false,
+-                inflight: 0,
+-                per_ring: Vec::new(),
+-                cancel_sent: false,
+-            });
+-        }
+-        with(|r| {
+-            let nrings = r.rings.len();
+-            for l in &mut listeners {
+-                l.per_ring = vec![0; nrings];
+-            }
+-            let total = (r.listeners.len() + listeners.len()) as u32 * r.cfg.accept_depth;
+-            let headroom = r.cfg.slots - r.cfg.max_connections;
+-            if total > headroom {
+-                return Err(PyValueError::new_err(format!(
+-                    "listeners x accept_depth ({total}) must not exceed headroom ({headroom}): that many accepts can land after the cap is reached"
+-                )));
+-            }
+-            let first = r.listeners.len();
+-            let count = listeners.len();
+-            r.listeners.extend(listeners);
+-            r.sync_accepts();
+-            Ok(UringServer { first, count })
+-        })?
++        accept_on(sockets, || Kind::Proto(factory.clone_ref(py)))
++    }
++
++    /// Accept on already listening sockets and answer HTTP/1.1 requests. An ordinary request costs one
++    /// call, `handler(head, body)`, and its connection owns no Python object. The handler returns
++    /// `(status, payload)` as for `Transport.write_http`, or anything else, which goes to
++    /// `park(exchange, reply)`. Whoever then has the reply calls `exchange.answer(reply, close)`.
++    /// `adopt(transport, busy)` returns a protocol for a connection that needs more, with `busy` true
++    /// while a reply is pending. That protocol also needs `answer(reply, close)`. An exception from the
++    /// handler that is an instance of `expected` closes the connection without a traceback.
++    #[pyo3(signature = (sockets, *, parser, handler, adopt, park, expected))]
++    fn serve_http(
++        &self,
++        sockets: &Bound<'_, PyAny>,
++        parser: Py<HeadParser>,
++        handler: Py<PyAny>,
++        adopt: Py<PyAny>,
++        park: Py<PyAny>,
++        expected: Py<PyAny>,
++    ) -> PyResult<UringServer> {
++        let http = Rc::new(native::Http { parser, handler, adopt, park, expected });
++        let index = with(|r| {
++            let index = u8::try_from(r.https.len()).map_err(|_| PyValueError::new_err("too many HTTP servers on one ring"))?;
++            r.https.push(http.clone());
++            Ok::<_, PyErr>(index)
++        })??;
++        accept_on(sockets, || Kind::Http(index))
+     }
+ 
+     /// Accept on already listening sockets and hand each connection to a coroutine as a
+@@ -405,6 +428,7 @@ impl Uring {
+                     inflight: 0,
+                     per_ring: vec![0; r.rings.len()],
+                     cancel_sent: false,
++                    waiting: 0,
+                 });
+             }
+             r.sync_accepts();
+@@ -428,6 +452,44 @@ impl Uring {
+     }
+ }
+ 
++/// Start accepting on listening sockets whose connections all become `kind`.
++fn accept_on(sockets: &Bound<'_, PyAny>, kind: impl Fn() -> Kind) -> PyResult<UringServer> {
++    let mut listeners = Vec::new();
++    for sock in sockets.try_iter()? {
++        let sock = sock?;
++        let fd: RawFd = sock.call_method0("fileno")?.extract()?;
++        listeners.push(Listener {
++            fd,
++            _sock: sock.unbind(),
++            kind: kind(),
++            wanted: true,
++            closed: false,
++            inflight: 0,
++            per_ring: Vec::new(),
++            cancel_sent: false,
++            waiting: 0,
++        });
++    }
++    with(|r| {
++        let nrings = r.rings.len();
++        for l in &mut listeners {
++            l.per_ring = vec![0; nrings];
++        }
++        let total = (r.listeners.len() + listeners.len()) as u32 * r.cfg.accept_depth;
++        let headroom = r.cfg.slots - r.cfg.max_connections;
++        if total > headroom {
++            return Err(PyValueError::new_err(format!(
++                "listeners x accept_depth ({total}) must not exceed headroom ({headroom}): that many accepts can land after the cap is reached"
++            )));
++        }
++        let first = r.listeners.len();
++        let count = listeners.len();
++        r.listeners.extend(listeners);
++        r.sync_accepts();
++        Ok(UringServer { first, count })
++    })?
++}
++
+ /// The counters of the ring owned by the calling thread.
+ #[pyfunction]
+ pub(crate) fn ring_stats(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+@@ -454,10 +516,13 @@ fn collect_stats(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+         d.set_item("cq_recv", s.cq_recv)?;
+         d.set_item("cq_send", s.cq_send)?;
+         d.set_item("cq_other", s.cq_other)?;
++        d.set_item("renewed", s.renewed)?;
+         d.set_item("accepted", s.accepted)?;
+         d.set_item("rejected", s.rejected)?;
+         d.set_item("closed", s.closed)?;
+         d.set_item("enobufs", s.enobufs)?;
++        d.set_item("http_direct", s.http_direct)?;
++        d.set_item("http_adopted", s.http_adopted)?;
+         d.set_item("send_short", s.send_short)?;
+         d.set_item("overflow_turns", s.overflow_turns)?;
+         d.set_item("cq_overflow", overflow)?;
+@@ -517,6 +582,7 @@ pub(crate) fn init_pymodule(module: &Bound<'_, PyModule>) -> PyResult<()> {
+     module.add_function(wrap_pyfunction!(ring_stats, module)?)?;
+     module.add_class::<Transport>()?;
+     module.add_class::<UringServer>()?;
++    module.add_class::<native::HttpExchange>()?;
+     super::stream::init(module)?;
+     let _ = PyList::empty(module.py());
+     Ok(())
+diff --git a/src/uring/driver.rs b/src/uring/driver.rs
+index 94f1a19..fc5cdb7 100644
+--- a/src/uring/driver.rs
++++ b/src/uring/driver.rs
+@@ -1,18 +1,18 @@
+ //! The wait step of a loop turn and the completion handlers. Handlers take short borrows of
+ //! the ring state and never hold one across a call into Python.
+ use super::*;
+-use raw::enter_raw;
++use raw::{enter_raw, submit_raw};
+ 
+ /// Run `f` on the ring state. Only the driver calls this, and never from inside another
+ /// `inner` call, so the borrow cannot fail.
+-fn inner<R>(f: impl FnOnce(&mut Inner) -> R) -> R {
++pub(super) fn inner<R>(f: impl FnOnce(&mut Inner) -> R) -> R {
+     RING.with(|cell| {
+         let mut guard = cell.try_borrow_mut().expect("io_uring state borrowed twice");
+         f(guard.as_mut().expect("io_uring state missing"))
+     })
+ }
+ 
+-fn report(py: Python<'_>, err: PyErr) {
++pub(super) fn report(py: Python<'_>, err: PyErr) {
+     inner(|r| r.stats.callback_errors += 1);
+     err.print(py);
+ }
+@@ -57,7 +57,7 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
+             r.arm_mio();
+         }
+         for k in 1..r.rings.len() {
+-            if !r.rings[k].wake_armed {
++            if !r.rings[k].wake_armed && r.rings[k].efd >= 0 {
+                 r.arm_wake(k);
+             }
+         }
+@@ -93,6 +93,7 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
+             || r.mio_pending
+             || others
+             || !r.starved.is_empty()
++            || !r.ready.is_empty()
+             || overflowed;
+         let limit = match (timeout, r.timeout()) {
+             (Some(a), Some(b)) => Some(a.min(b)),
+@@ -151,6 +152,12 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
+             r.sweep_idle();
+         }
+     });
++    //: these accepts finish inside the submit, so the drains below already see the connections
++    if inner(|r| r.cfg.count_waiting && r.accept_waiting()) {
++        for k in 0..inner(|r| r.rings.len()) {
++            submit_now(k);
++        }
++    }
+     let budget = inner(|r| r.cfg.cqe_budget);
+     drain(py, 0, budget);
+     if lazy {
+@@ -165,6 +172,12 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
+             drain(py, k, budget);
+         }
+     }
++    for n in 0..inner(|r| r.cfg.newest_first) {
++        let Some((cqe, ring, data, later)) = inner(|r| r.take_ready(n)) else { break };
++        for (cqe, data) in std::iter::once((cqe, data)).chain(later) {
++            recv_done(py, cqe, cqe.user_data as u32, (cqe.user_data >> 32) as u32 & 0xFF_FFFF, ring, data);
++        }
++    }
+     inner(|r| {
+         let half = r.rings[0].bufs.count() as usize / 2;
+         //: bounded so that a burst cannot dry the buffers again
+@@ -175,6 +188,7 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
+                 r.arm_recv(slot);
+             }
+         }
++        r.renew_receives();
+     });
+     deliver_notes(py);
+     drain_graveyard();
+@@ -219,9 +233,27 @@ fn enter_others() -> bool {
+     any
+ }
+ 
++/// Submit a ring's entries now. Their completions wait for a drain.
++fn submit_now(ring: usize) {
++    let todo = inner(|r| {
++        r.refill_from_backlog(ring);
++        let raw = &r.rings[ring].raw;
++        if raw.pending() == 0 {
++            return None;
++        }
++        raw.publish();
++        Some((raw.fd, raw.pending()))
++    });
++    if let Some((fd, n)) = todo {
++        //: entries the kernel refuses stay queued for the enter that ends the pass
++        let _ = submit_raw(fd, n);
++    }
++}
++
+ /// Take up to `budget` completions of one ring and run their handlers.
+ fn drain(py: Python<'_>, ring: usize, budget: usize) {
+     let mut handled = 0usize;
++    let hold = inner(|r| r.cfg.newest_first > 0);
+     let mut batch = [Cqe {
+         user_data: 0,
+         res: 0,
+@@ -248,7 +280,11 @@ fn drain(py: Python<'_>, ring: usize, budget: usize) {
+             break;
+         }
+         handled += n;
+-        for cqe in &batch[..n] {
++        for (i, cqe) in batch[..n].iter().enumerate() {
++            inner(|r| r.prefetch(&batch[..n], i));
++            if hold && cqe.user_data >> 56 == T_RECV && inner(|r| r.keep(py, *cqe, ring)) {
++                continue;
++            }
+             dispatch(py, *cqe, ring);
+         }
+         inner(|r| r.rings[ring].bufs.publish());
+@@ -266,7 +302,7 @@ fn dispatch(py: Python<'_>, cqe: Cqe, ring: usize) {
+     let slot = cqe.user_data as u32;
+     let gn = (cqe.user_data >> 32) as u32 & 0xFF_FFFF;
+     match op {
+-        T_RECV => recv_done(py, cqe, slot, gn, ring),
++        T_RECV => recv_done(py, cqe, slot, gn, ring, None),
+         T_SEND => send_done(cqe, slot, gn),
+         T_ACCEPT => accept_done(py, cqe, slot, ring),
+         T_CLOSE | T_SHUTDOWN | T_CANCEL => inner(|r| {
+@@ -319,9 +355,9 @@ enum Step {
+     Lost(i32),
+ }
+ 
+-fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32, ring: usize) {
++fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32, ring: usize, data: Option<Py<PyBytes>>) {
+     let more = cqe.flags & CQE_F_MORE != 0;
+-    let bid = (cqe.flags & CQE_F_BUFFER != 0).then_some((cqe.flags >> 16) as u16);
++    let bid = (data.is_none() && cqe.flags & CQE_F_BUFFER != 0).then_some((cqe.flags >> 16) as u16);
+     let res = cqe.res;
+     let step = inner(|r| {
+         r.stats.cq_recv += 1;
+@@ -341,6 +377,9 @@ fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32, ring: usize) {
+         let paused = c.paused;
+         let stream = c.stream;
+         if res > 0 {
++            if data.is_some() {
++                return if live { Step::Data(std::ptr::null(), 0, 0) } else { Step::Skip };
++            }
+             let Some(b) = bid else { return Step::Skip };
+             if live {
+                 return Step::Data(r.rings[ring].bufs.get(b, res as usize), res as usize, b);
+@@ -381,9 +420,34 @@ fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32, ring: usize) {
+     match step {
+         Step::Skip => {}
+         Step::Data(ptr, len, bid) => {
+-            // SAFETY: the kernel filled len bytes and the buffer is not handed back yet.
+-            let bytes = PyBytes::new(py, unsafe { std::slice::from_raw_parts(ptr, len) });
+-            inner(|r| r.rings[ring].bufs.add(bid));
++            if let Some((http, busy)) = inner(|r| r.http_of(slot)) {
++                inner(|r| {
++                    if r.cfg.idle_timeout.is_some() {
++                        r.conns[slot as usize].idle_since = Some(r.now);
++                    }
++                });
++                let raw = match &data {
++                    Some(data) => data.bind(py).as_bytes(),
++                    // SAFETY: the kernel filled len bytes and the buffer is not handed back yet.
++                    None => unsafe { std::slice::from_raw_parts(ptr, len) },
++                };
++                let done = !busy && http.serve(py, raw, slot, gn);
++                if done || !native::adopt(py, &http, slot, gn) {
++                    if data.is_none() {
++                        inner(|r| r.rings[ring].bufs.add(bid));
++                    }
++                    return finish_recv(slot, gn, more, res);
++                }
++            }
++            let bytes = match data {
++                Some(data) => data.into_bound(py),
++                None => {
++                    // SAFETY: the kernel filled len bytes and the buffer is not handed back yet.
++                    let bytes = PyBytes::new(py, unsafe { std::slice::from_raw_parts(ptr, len) });
++                    inner(|r| r.rings[ring].bufs.add(bid));
++                    bytes
++                }
++            };
+             let delivered = inner(|r| {
+                 let now = r.now;
+                 let idle = r.cfg.idle_timeout.is_some();
+@@ -430,12 +494,12 @@ fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32, ring: usize) {
+ }
+ 
+ /// Re-arm a callback connection's receive and free the slot if this was its last entry.
+-/// A stream is armed again only when a coroutine asks for more.
++/// A stream is armed again only when a coroutine asks for more, or still waits after a cancelled receive.
+ fn finish_recv(slot: u32, gn: u32, more: bool, res: i32) {
+     inner(|r| {
+         if r.conn_live(slot, gn) {
+             let stream = r.conns[slot as usize].stream;
+-            if !stream && !more && (res > 0 || res == -libc::ECANCELED) {
++            if !more && (res == -libc::ECANCELED || !stream && res > 0) {
+                 r.arm_recv(slot);
+             }
+             r.maybe_free(slot);
+@@ -445,6 +509,12 @@ fn finish_recv(slot: u32, gn: u32, more: bool, res: i32) {
+ 
+ /// Returns true if the protocol wants to keep the half-closed connection.
+ fn eof_received(py: Python<'_>, slot: u32, gn: u32) -> bool {
++    //: a pending reply still goes out, and the protocol closes after it
++    if let Some((http, true)) = inner(|r| r.conn_live(slot, gn).then(|| r.http_of(slot)).flatten())
++        && !native::adopt(py, &http, slot, gn)
++    {
++        return true;
++    }
+     let proto = inner(|r| r.conn_live(slot, gn).then(|| r.conns[slot as usize].proto.as_ref().map(|p| p.clone_ref(py))).flatten());
+     let Some(proto) = proto else { return false };
+     let Ok(method) = proto.bind(py).getattr("eof_received") else {
+@@ -562,7 +632,7 @@ fn accept_done(py: Python<'_>, cqe: Cqe, li: u32, ring: usize) {
+                 }
+             }
+         }
+-        if !more {
++        if !more && !r.cfg.count_waiting {
+             r.sync_accepts();
+         }
+         accepted
+@@ -598,6 +668,7 @@ fn new_connection(py: Python<'_>, li: u32, fd: RawFd, ring: usize) {
+         let target = match &r.listeners[li as usize].kind {
+             Kind::Proto(f) => Target::Proto(f.clone_ref(py)),
+             Kind::Stream(a) => Target::Stream(*a),
++            Kind::Http(i) => Target::Http(*i),
+         };
+         Some((slot, gn, target))
+     });
+@@ -623,31 +694,54 @@ fn new_connection(py: Python<'_>, li: u32, fd: RawFd, ring: usize) {
+     let factory = match target {
+         Target::Proto(f) => f,
+         Target::Stream(a) => return new_stream(py, a, slot, gn),
++        Target::Http(i) => {
++            return inner(|r| {
++                let c = &mut r.conns[slot as usize];
++                c.data_to = DataTo::Http;
++                c.http = i;
++                r.arm_recv(slot);
++            });
++        }
+     };
++    if attach(py, |t| factory.bind(py).call1((t,)), slot, gn) {
++        inner(|r| r.arm_recv(slot));
++    }
++}
++
++/// Make the transport and the protocol of a connection. On failure the connection is closed.
++pub(super) fn attach<'py>(
++    py: Python<'py>,
++    make: impl FnOnce(&Py<Transport>) -> PyResult<Bound<'py, PyAny>>,
++    slot: u32,
++    gn: u32,
++) -> bool {
+     let transport = match Py::new(py, Transport { slot, gn }) {
+         Ok(t) => t,
+         Err(err) => {
+             report(py, err);
+             abandon(slot);
+-            return;
++            return false;
+         }
+     };
+     let proto = (|| {
+-        let proto = factory.bind(py).call1((&transport,))?;
++        let proto = make(&transport)?;
+         let data_fn = proto.getattr("data_received")?;
+         Ok::<_, PyErr>((proto.unbind(), data_fn.unbind()))
+     })();
+     match proto {
+-        Ok((proto, data_fn)) => inner(|r| {
+-            let c = &mut r.conns[slot as usize];
+-            c.proto = Some(proto);
+-            c.data_fn = Some(data_fn);
+-            c.transport = Some(transport);
+-            r.arm_recv(slot);
+-        }),
++        Ok((proto, data_fn)) => {
++            inner(|r| {
++                let c = &mut r.conns[slot as usize];
++                c.proto = Some(proto);
++                c.data_fn = Some(data_fn);
++                c.transport = Some(transport);
++            });
++            true
++        }
+         Err(err) => {
+             report(py, err);
+             abandon(slot);
++            false
+         }
+     }
+ }
+@@ -655,6 +749,7 @@ fn new_connection(py: Python<'_>, li: u32, fd: RawFd, ring: usize) {
+ enum Target {
+     Proto(Py<PyAny>),
+     Stream(usize),
++    Http(u8),
+ }
+ 
+ /// Hand a new connection to the coroutine that accepts streams.
+@@ -694,6 +789,9 @@ fn new_stream(py: Python<'_>, acceptor: usize, slot: u32, gn: u32) {
+ fn abandon(slot: u32) {
+     inner(|r| {
+         let c = &mut r.conns[slot as usize];
++        if c.sending || !c.q.is_empty() {
++            return r.lose(slot, None);
++        }
+         c.lost_queued = true;
+         c.lost_done = true;
+         c.dead = true;
+@@ -717,6 +815,11 @@ fn deliver_notes(py: Python<'_>) -> bool {
+                 wake(py, slot, gn, matches!(note, Note::WakeRead));
+                 continue;
+             }
++            if let Note::PauseWriting = note
++                && let Some((http, _)) = inner(|r| r.conn_live(slot, gn).then(|| r.http_of(slot)).flatten())
++            {
++                native::adopt(py, &http, slot, gn);
++            }
+             let proto = inner(|r| r.conn_live(slot, gn).then(|| r.conns[slot as usize].proto.as_ref().map(|p| p.clone_ref(py))).flatten());
+             if let Some(proto) = &proto {
+                 let bound = proto.bind(py);
+diff --git a/src/uring/mod.rs b/src/uring/mod.rs
+index cbcc5a5..cf76e43 100644
+--- a/src/uring/mod.rs
++++ b/src/uring/mod.rs
+@@ -36,6 +36,7 @@ use std::{
+     collections::VecDeque,
+     io,
+     os::fd::RawFd,
++    rc::Rc,
+     sync::{
+         Arc,
+         atomic::{AtomicBool, AtomicU8, Ordering},
+@@ -68,12 +69,30 @@ const MAX_RINGS: u32 = 16;
+ const RETRY_ACCEPT_AFTER: Duration = Duration::from_millis(50);
+ const RETRY_RING_AFTER: Duration = Duration::from_secs(1);
+ const SLOT_CHUNK: u32 = 1024;
++//: most connections one pass takes from one listener when it accepts only those that wait
++const COUNT_MAX: u32 = 128;
++//: most receives renewed in one pass
++const RENEW_BATCH: usize = 32;
+ 
+ #[inline]
+ fn tag(op: u64, gn: u32, slot: u32) -> u64 {
+     op << 56 | (gn as u64 & 0xFF_FFFF) << 32 | slot as u64
+ }
+ 
++/// Ask the processor to load `len` bytes into its cache. Does nothing on other processors than x86-64.
++#[inline]
++#[allow(unused_variables)]
++fn load_early(p: *const u8, len: usize) {
++    #[cfg(target_arch = "x86_64")]
++    {
++        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
++        for at in (0..len).step_by(64) {
++            // SAFETY: a prefetch reads nothing the program can see and never faults.
++            unsafe { _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(at).cast::<i8>()) };
++        }
++    }
++}
++
+ #[derive(Clone)]
+ struct Config {
+     multishot: bool,
+@@ -98,6 +117,18 @@ struct Config {
+     //: rings after the first are entered once per pass, only when they have entries to submit or
+     //  deferred work (the kernel flags it), and never make the pass skip its wait
+     lazy_rings: bool,
++    //: On Linux 6.8 (but not 7.0) an entry on a direct descriptor keeps every descriptor closed after it was
++    //  submitted in memory, about 4 KB each, until the entry completes. A receive can last as long as its
++    //  connection, so after this many closes the receives armed before them are cancelled and armed again.
++    //  Zero never renews.
++    renew_after: u32,
++    //: received requests wait in a list, and each pass answers this many, newest first. Zero answers all, in order.
++    newest_first: usize,
++    //: with `newest_first`, the oldest request gets every fourth answer once it has waited this long
++    overdue: Duration,
++    //: accept only connections that already wait, because an accept that finds none costs the kernel a
++    //  socket and a file that it frees again. Nothing announces them, so this needs a wait with a time limit.
++    count_waiting: bool,
+     ring: RingOptions,
+ }
+ 
+@@ -109,6 +140,8 @@ struct RingOptions {
+     buffer_size: u32,
+     //: entries of the fixed-file table, zero without direct descriptors
+     table: u32,
++    //: rings after the first have an eventfd that ends the wait on the first one
++    wakes: bool,
+ }
+ 
+ #[derive(Default, Clone)]
+@@ -117,6 +150,8 @@ struct Stats {
+     blocking_enters: u64,
+     other_enters: u64,
+     skipped_enters: u64,
++    http_direct: u64,
++    http_adopted: u64,
+     sqes: u64,
+     cqes: u64,
+     cq_accept: u64,
+@@ -136,14 +171,17 @@ struct Stats {
+     mio_wakes: u64,
+     callback_errors: u64,
+     idle_closed: u64,
++    renewed: u64,
+     streams_accepted: u64,
+ }
+ 
+-/// What an accepted connection becomes: a callback protocol, or a stream that goes to the
+-/// acceptor with the given index.
++/// What an accepted connection becomes: a callback protocol, a stream that goes to the acceptor
++/// with the given index, or a connection that the driver answers with that entry of
++/// `Inner::https`.
+ enum Kind {
+     Proto(Py<PyAny>),
+     Stream(usize),
++    Http(u8),
+ }
+ 
+ /// Accepted streams that no coroutine has taken yet, and the event that wakes the one
+@@ -165,6 +203,20 @@ struct Listener {
+     //: accept entries in flight on each ring (direct mode only ever uses more than ring 0)
+     per_ring: Vec<u32>,
+     cancel_sent: bool,
++    //: with `count_waiting`, connections to accept now. Zero outside `accept_waiting`.
++    waiting: u32,
++}
++
++/// Who gets the bytes of a connection that is not a stream.
++#[derive(Default, Clone, Copy, PartialEq)]
++enum DataTo {
++    /// The protocol object, through `data_fn`.
++    #[default]
++    Protocol,
++    /// The driver answers HTTP requests itself.
++    Http,
++    /// As `Http`, and the reply to one request is pending.
++    HttpBusy,
+ }
+ 
+ #[derive(Default)]
+@@ -177,6 +229,11 @@ struct Conn {
+     //: kernel entries that have not completed yet
+     inflight: u16,
+     recv_armed: bool,
++    //: the value of `Inner::epoch` when the receive was armed
++    epoch: u32,
++    //: a completed receive waits in `Inner::ready`, and later ones of this connection wait here, in order
++    queued: bool,
++    later: Vec<(Cqe, Option<Py<PyBytes>>)>,
+     cancel_sent: bool,
+     paused: bool,
+     eof: bool,
+@@ -194,6 +251,9 @@ struct Conn {
+     q: send_queue::SendQueue<Py<PyBytes>>,
+     proto: Option<Py<PyAny>>,
+     data_fn: Option<Py<PyAny>>,
++    data_to: DataTo,
++    //: the entry of `Inner::https` that answers this connection
++    http: u8,
+     transport: Option<Py<Transport>>,
+     //: stream mode: a coroutine reads and writes, nothing is called back
+     stream: bool,
+@@ -274,7 +334,7 @@ impl RingState {
+             ring.raw
+                 .register_files_sparse(o.table)
+                 .map_err(|e| io::Error::new(e.kind(), format!("registering a fixed-file table of {} entries: {e}", o.table)))?;
+-            if k > 0 {
++            if k > 0 && o.wakes {
+                 // SAFETY: plain eventfd creation, checked below. The ring owns it from here and closes it on drop.
+                 ring.efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+                 if ring.efd < 0 {
+@@ -317,12 +377,22 @@ struct Inner {
+     accept_probing: bool,
+     ring_retry_at: Option<Instant>,
+     starved: Vec<(u32, u32)>,
++    ready: VecDeque<(Cqe, usize, Instant, Option<Py<PyBytes>>)>,
+     notes: Vec<(u32, u32, Note)>,
+     graveyard: Vec<Py<PyAny>>,
+     acceptors: Vec<Acceptor>,
+     //: the time at the end of the last wait, kept only with an idle timeout
+     now: Instant,
+     sweep_at: Option<Instant>,
++    //: direct descriptors closed since the last renewal of receives began
++    released: u32,
++    //: connection records that the renewal under way may look at now
++    renew_due: usize,
++    //: counts the renewals
++    epoch: u32,
++    //: the next connection record that the renewal under way looks at
++    renew_at: Option<usize>,
++    https: Vec<Rc<native::Http>>,
+     stats: Stats,
+ }
+ 
+@@ -432,6 +502,39 @@ impl Inner {
+             .is_some_and(|c| c.used && c.gn & 0xFF_FFFF == gn & 0xFF_FFFF)
+     }
+ 
++    /// The connection record of a receive or send completion.
++    fn conn_of(&self, cqe: &Cqe) -> Option<&Conn> {
++        matches!(cqe.user_data >> 56, T_RECV | T_SEND)
++            .then(|| self.conns.get(cqe.user_data as u32 as usize))
++            .flatten()
++    }
++
++    /// Before completion `i` of a batch is handled, load what the ones after it will touch.
++    fn prefetch(&self, batch: &[Cqe], i: usize) {
++        if let Some(c) = batch.get(i + 8).and_then(|cqe| self.conn_of(cqe)) {
++            load_early(std::ptr::from_ref(c).cast::<u8>(), size_of::<Conn>());
++        }
++        if let Some(c) = batch.get(i + 4).and_then(|cqe| self.conn_of(cqe)) {
++            if let Some(f) = &c.data_fn {
++                load_early(f.as_ptr().cast::<u8>(), 64);
++            }
++            if let Some(b) = c.q.front() {
++                load_early(b.as_ptr().cast::<u8>(), 64);
++            }
++        }
++    }
++
++    /// How the driver answers a live connection, and whether a reply is pending. `None` with a protocol.
++    fn http_of(&self, slot: u32) -> Option<(Rc<native::Http>, bool)> {
++        let c = &self.conns[slot as usize];
++        let busy = match c.data_to {
++            DataTo::Http => false,
++            DataTo::HttpBusy => true,
++            _ => return None,
++        };
++        (!c.dead).then(|| (self.https[c.http as usize].clone(), busy))
++    }
++
+     fn arm_mio(&mut self) {
+         self.mio_armed = true;
+         self.sqe(Sqe {
+@@ -456,6 +559,7 @@ impl Inner {
+             return;
+         }
+         c.recv_armed = true;
++        c.epoch = self.epoch;
+         c.inflight += 1;
+         let ring = c.ring as usize;
+         let e = Sqe {
+@@ -673,9 +777,62 @@ impl Inner {
+     fn release_slot(&mut self, ring: usize) {
+         let r = &mut self.rings[ring];
+         r.used = r.used.saturating_sub(1);
++        self.released = self.released.saturating_add(1);
++        if self.renew_at.is_some() {
++            //: The renewal keeps step with the closes, because a burst of it would delay requests. It ends when
++            //  about half of the next `renew_after` closes have happened.
++            self.renew_due += 1 + 2 * self.conns.len() / self.cfg.renew_after as usize;
++        }
+         self.sync_accepts();
+     }
+ 
++    /// Cancel a batch of the receives that were armed before many descriptors closed. The cancelled receive
++    /// completes with ECANCELED and is armed again there. Bytes that arrive in between stay in the socket.
++    fn renew_receives(&mut self) {
++        let from = match self.renew_at {
++            Some(at) => at,
++            None if self.cfg.renew_after > 0 && self.released >= self.cfg.renew_after => {
++                self.released = 0;
++                self.renew_due = 0;
++                self.epoch = self.epoch.wrapping_add(1);
++                0
++            }
++            None => return,
++        };
++        let end = self.conns.len().min(from + self.renew_due);
++        let mut at = from;
++        let mut left = RENEW_BATCH;
++        while at < end && left > 0 {
++            let c = &self.conns[at];
++            if c.used && c.recv_armed && !c.cancel_sent && !c.closing && !c.dead && c.epoch != self.epoch {
++                self.cancel_recv(at as u32);
++                self.stats.renewed += 1;
++                left -= 1;
++            }
++            at += 1;
++        }
++        self.renew_due -= at - from;
++        self.renew_at = (at < self.conns.len()).then_some(at);
++    }
++
++    /// Cancel the armed receive, on the ring that holds it.
++    fn cancel_recv(&mut self, slot: u32) {
++        let c = &mut self.conns[slot as usize];
++        c.cancel_sent = true;
++        c.inflight += 1;
++        let (gn, ring) = (c.gn, c.ring as usize);
++        self.push_group(
++            ring,
++            &[Sqe {
++                opcode: OP_ASYNC_CANCEL,
++                fd: -1,
++                addr: tag(T_RECV, gn, slot),
++                user_data: tag(T_CANCEL, gn, slot),
++                ..Default::default()
++            }],
++        );
++    }
++
+     /// Ask ring 0 to tell us when ring `k` has deferred work, through the ring's eventfd.
+     fn arm_wake(&mut self, k: usize) {
+         self.rings[k].wake_armed = true;
+@@ -694,6 +851,38 @@ impl Inner {
+         !self.accept_paused && self.accept_retry_at.is_none()
+     }
+ 
++    /// Arm one accept for every connection that waits now. Whether accepts were queued.
++    fn accept_waiting(&mut self) -> bool {
++        if !self.accept_allowed() {
++            return false;
++        }
++        let depth = self.cfg.accept_depth;
++        let mut any = false;
++        //: a connection without a record can only be reset, so all listeners together take no more than fit
++        let mut left = self.free_records();
++        for l in &mut self.listeners {
++            if l.wanted && !l.closed {
++                //: without a count, accepts stay armed as usual
++                l.waiting = raw::waiting_on(l.fd).unwrap_or(depth).min(COUNT_MAX).min(l.inflight + left);
++                left -= l.waiting.saturating_sub(l.inflight);
++                any |= l.waiting > l.inflight;
++            }
++        }
++        if any {
++            self.sync_accepts();
++        }
++        for l in &mut self.listeners {
++            l.waiting = 0;
++        }
++        any
++    }
++
++    /// Connection records that no connection and no accept in flight needs.
++    fn free_records(&self) -> u32 {
++        let armed: u32 = self.listeners.iter().map(|l| l.inflight).sum();
++        self.cfg.slots.saturating_sub(self.open + armed)
++    }
++
+     fn sync_accepts(&mut self) {
+         let allowed = self.accept_allowed();
+         let depth = self.cfg.accept_depth;
+@@ -707,7 +896,12 @@ impl Inner {
+                 //  of single-shot accepts bounds the overshoot by that number.
+                 //: after a failed accept (out of descriptors or memory) one accept probes until one succeeds,
+                 //  so a retry costs one failure and not a whole depth of them
+-                let target = if self.accept_probing { 1 } else { depth.max(1) };
++                let target = match (self.cfg.count_waiting, self.accept_probing) {
++                    (true, true) => l.waiting.min(1),
++                    (true, false) => l.waiting,
++                    (false, true) => 1,
++                    (false, false) => depth.max(1),
++                };
+                 let fd = l.fd;
+                 if !direct {
+                     while self.listeners[i].inflight < target {
+@@ -808,6 +1002,51 @@ impl Inner {
+         }
+     }
+ 
++    /// Keep a completed receive for later. False when its connection is gone and it can be handled now.
++    fn keep(&mut self, py: Python<'_>, cqe: Cqe, ring: usize) -> bool {
++        let slot = cqe.user_data as u32;
++        if !self.conn_live(slot, (cqe.user_data >> 32) as u32 & 0xFF_FFFF) {
++            return false;
++        }
++        //: a cancelled receive is armed again at once, so that it takes no request's place in the list
++        if cqe.res == -libc::ECANCELED && !self.conns[slot as usize].queued {
++            return false;
++        }
++        //: a copy, so that the buffer can receive the next request while this one waits
++        let mut data = None;
++        if cqe.res > 0 && cqe.flags & CQE_F_BUFFER != 0 {
++            let bid = (cqe.flags >> 16) as u16;
++            let len = cqe.res as usize;
++            // SAFETY: the kernel filled len bytes and the buffer is not handed back yet.
++            let bytes = unsafe { std::slice::from_raw_parts(self.rings[ring].bufs.get(bid, len), len) };
++            data = Some(PyBytes::new(py, bytes).unbind());
++            self.rings[ring].bufs.add(bid);
++        }
++        let c = &mut self.conns[slot as usize];
++        if c.queued {
++            c.later.push((cqe, data));
++        } else {
++            c.queued = true;
++            self.ready.push_back((cqe, ring, Instant::now(), data));
++        }
++        true
++    }
++
++    /// The next receive to answer, with the later ones of the same connection. The oldest one gets a share, so none waits forever.
++    #[allow(clippy::type_complexity)]
++    fn take_ready(&mut self, n: usize) -> Option<(Cqe, usize, Option<Py<PyBytes>>, Vec<(Cqe, Option<Py<PyBytes>>)>)> {
++        let front = n % 4 == 3 && self.ready.front()?.2.elapsed() >= self.cfg.overdue;
++        let (cqe, ring, _, data) = if front { self.ready.pop_front()? } else { self.ready.pop_back()? };
++        let slot = cqe.user_data as u32;
++        if !self.conn_live(slot, (cqe.user_data >> 32) as u32 & 0xFF_FFFF) {
++            //: the slot may belong to a new connection with receives of its own in the list
++            return Some((cqe, ring, data, Vec::new()));
++        }
++        let c = &mut self.conns[slot as usize];
++        c.queued = false;
++        Some((cqe, ring, data, std::mem::take(&mut c.later)))
++    }
++
+     fn next_slot(&mut self) -> Option<u32> {
+         if self.free.is_empty() {
+             //: records are made as connections arrive, so a high limit costs nothing until it is used
+@@ -853,6 +1092,7 @@ impl Inner {
+ 
+ mod api;
+ mod driver;
++mod native;
+ mod stream;
+ use crate::events::Event;
+ use api::Transport;
+diff --git a/src/uring/native.rs b/src/uring/native.rs
+new file mode 100644
+index 0000000..9ba4c5b
+--- /dev/null
++++ b/src/uring/native.rs
+@@ -0,0 +1,195 @@
++//! HTTP/1.1 connections that the driver answers itself.
++//!
++//! A receive that holds exactly one complete request which keeps its connection open costs one
++//! call into Python, the handler, and the connection owns no Python object. Everything else (a
++//! request in parts, pipelining, a malformed or chunked request, a close, bytes or an end of file
++//! while a reply is pending, a full send queue) goes to a protocol object that `adopt` makes at
++//! that moment. It gets the same bytes, and the connection stays with it from then on, so only
++//! the ordinary case is written twice.
++use super::{
++    api::{frame, queue},
++    driver::{attach, inner, report},
++    *,
++};
++use crate::http::{Head, HeadParser};
++
++pub(super) struct Http {
++    pub parser: Py<HeadParser>,
++    //: handler(head, body) returns (status, payload), or anything else for `park`
++    pub handler: Py<PyAny>,
++    //: adopt(transport, busy) returns the protocol that takes a connection over
++    pub adopt: Py<PyAny>,
++    //: park(exchange, reply) arranges a later `exchange.answer(reply, close)` or `exchange.abort()`
++    pub park: Py<PyAny>,
++    //: exceptions from the handler that close the connection without a traceback
++    pub expected: Py<PyAny>,
++}
++
++impl Http {
++    /// Answer `data` if it is one ordinary request. False leaves everything to `adopt`.
++    pub(super) fn serve(&self, py: Python<'_>, data: &[u8], slot: u32, gn: u32) -> bool {
++        //: a refused head is parsed again by the protocol, which knows how to refuse it
++        let Ok(Some(head)) = self.parser.get().read_slice(py, data) else {
++            return false;
++        };
++        let rest = &data[head.size..];
++        if head.chunked
++            || !head.keep_alive
++            || head.minor_version != 1
++            || rest.len() as u64 != head.content_length.unwrap_or(0)
++        {
++            return false;
++        }
++        inner(|r| r.stats.http_direct += 1);
++        let body = PyBytes::new(py, rest);
++        let reply = match Bound::new(py, head).and_then(|head| self.call(py, &head, &body)) {
++            Ok(reply) => reply,
++            Err(err) => {
++                if !err.is_instance(py, self.expected.bind(py)) {
++                    report(py, err);
++                }
++                lose(slot, gn);
++                return true;
++            }
++        };
++        let sent = match reply.cast::<PyTuple>() {
++            Ok(parts) => send(py, slot, gn, parts, false),
++            Err(_) => self.wait(py, &reply, slot, gn),
++        };
++        if let Err(err) = sent {
++            report(py, err);
++            lose(slot, gn);
++        }
++        true
++    }
++
++    fn call<'py>(&self, py: Python<'py>, head: &Bound<'py, Head>, body: &Bound<'py, PyBytes>) -> PyResult<Bound<'py, PyAny>> {
++        let args = [head.as_ptr(), body.as_ptr()];
++        // SAFETY: all pointers are live objects. The call borrows them and returns a new reference or null.
++        unsafe {
++            let res = ffi::PyObject_Vectorcall(self.handler.as_ptr(), args.as_ptr(), args.len(), std::ptr::null_mut());
++            Bound::from_owned_ptr_or_err(py, res)
++        }
++    }
++
++    fn wait(&self, py: Python<'_>, reply: &Bound<'_, PyAny>, slot: u32, gn: u32) -> PyResult<()> {
++        let exchange = Py::new(py, HttpExchange { slot, gn, home: thread_mark() })?;
++        //: before the call, because the reply may already be there
++        inner(|r| {
++            if r.conn_live(slot, gn) {
++                r.conns[slot as usize].data_to = DataTo::HttpBusy;
++            }
++        });
++        self.park.bind(py).call1((exchange, reply)).map(drop)
++    }
++}
++
++/// Give a connection a protocol object, which gets all its events from now on.
++pub(super) fn adopt(py: Python<'_>, http: &Http, slot: u32, gn: u32) -> bool {
++    let busy = inner(|r| {
++        r.stats.http_adopted += 1;
++        let c = &mut r.conns[slot as usize];
++        std::mem::take(&mut c.data_to) == DataTo::HttpBusy
++    });
++    attach(py, |transport| http.adopt.bind(py).call1((transport, busy)), slot, gn)
++        && inner(|r| !r.conns[slot as usize].closing)
++}
++
++/// The same value for every call on one thread, and different for threads that live at the same time.
++fn thread_mark() -> usize {
++    RING.with(|cell| std::ptr::from_ref(cell).addr())
++}
++
++fn send(py: Python<'_>, slot: u32, gn: u32, parts: &Bound<'_, PyTuple>, close: bool) -> PyResult<()> {
++    if parts.len() != 2 {
++        return Err(PyValueError::new_err(format!("a reply has 2 parts, this one has {}", parts.len())));
++    }
++    let (status, payload) = (parts.get_item(0)?, parts.get_item(1)?);
++    let data = frame(py, status.cast::<PyBytes>()?, payload.cast::<PyBytes>()?, close)?;
++    queue(slot, gn, data.unbind())
++}
++
++fn lose(slot: u32, gn: u32) {
++    try_with(|r| {
++        if r.conn_live(slot, gn) {
++            r.lose(slot, None);
++        }
++    });
++}
++
++/// The place of one pending reply. Valid only on the runtime thread.
++#[pyclass(frozen, module = "tonio._tonio")]
++pub(crate) struct HttpExchange {
++    slot: u32,
++    gn: u32,
++    home: usize,
++}
++
++enum Owner {
++    Gone,
++    Driver,
++    Protocol(Py<PyAny>),
++}
++
++#[pymethods]
++impl HttpExchange {
++    /// Send the pending reply, once. Does nothing when the client has gone. A bad reply is printed
++    /// and closes its connection only, because the caller may be answering many in a row.
++    fn answer(&self, py: Python<'_>, reply: &Bound<'_, PyAny>, close: bool) -> PyResult<()> {
++        self.check_thread()?;
++        let owner = try_with(|r| {
++            if !r.conn_live(self.slot, self.gn) {
++                return Owner::Gone;
++            }
++            let c = &mut r.conns[self.slot as usize];
++            if let Some(proto) = &c.proto {
++                return Owner::Protocol(proto.clone_ref(py));
++            }
++            if c.dead || c.data_to != DataTo::HttpBusy {
++                return Owner::Gone;
++            }
++            c.data_to = DataTo::Http;
++            Owner::Driver
++        })
++        .unwrap_or(Owner::Gone);
++        match owner {
++            Owner::Gone => Ok(()),
++            Owner::Protocol(proto) => proto.bind(py).call_method1("answer", (reply, close)).map(drop),
++            Owner::Driver => {
++                if let Err(err) = self.send_any(py, reply, close) {
++                    err.print(py);
++                    lose(self.slot, self.gn);
++                } else if close {
++                    try_with(|r| {
++                        if r.conn_live(self.slot, self.gn) {
++                            r.close_after_flush(self.slot);
++                        }
++                    });
++                }
++                Ok(())
++            }
++        }
++    }
++
++    /// Close the connection without a reply.
++    fn abort(&self) -> PyResult<()> {
++        self.check_thread()?;
++        lose(self.slot, self.gn);
++        Ok(())
++    }
++}
++
++impl HttpExchange {
++    //: a ring that is closed already is no error, but on another thread the reply would get lost silently
++    fn check_thread(&self) -> PyResult<()> {
++        if self.home == thread_mark() { Ok(()) } else { Err(not_here()) }
++    }
++
++    fn send_any(&self, py: Python<'_>, reply: &Bound<'_, PyAny>, close: bool) -> PyResult<()> {
++        if let Ok(parts) = reply.cast::<PyTuple>() {
++            return send(py, self.slot, self.gn, parts, close);
++        }
++        let parts = reply.try_iter()?.collect::<PyResult<Vec<_>>>()?;
++        send(py, self.slot, self.gn, &PyTuple::new(py, parts)?, close)
++    }
++}
+diff --git a/src/uring/raw.rs b/src/uring/raw.rs
+index bfbfe68..599b921 100644
+--- a/src/uring/raw.rs
++++ b/src/uring/raw.rs
+@@ -421,6 +421,33 @@ pub(super) fn enter_raw(fd: RawFd, to_submit: u32, min_complete: u32, timeout_ns
+     Ok(())
+ }
+ 
++/// How many connections wait to be accepted on a listening TCP socket.
++pub(super) fn waiting_on(fd: RawFd) -> io::Result<u32> {
++    const LISTEN: u8 = 10;
++    //: the first 32 bytes of struct tcp_info: eight bytes, then rto, ato, snd_mss, rcv_mss, unacked, sacked
++    let mut info = [0u32; 8];
++    let mut len = size_of_val(&info) as libc::socklen_t;
++    // SAFETY: the kernel writes at most len bytes into info.
++    let rc = unsafe { libc::getsockopt(fd, libc::IPPROTO_TCP, libc::TCP_INFO, info.as_mut_ptr().cast(), &raw mut len) };
++    if rc < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    if info[0].to_ne_bytes()[0] != LISTEN {
++        return Err(io::Error::other("not a listening TCP socket"));
++    }
++    //: a listening socket reports the length of its accept queue as unacked
++    Ok(info[6])
++}
++
++/// Submit without waiting and without running deferred completion work.
++pub(super) fn submit_raw(fd: RawFd, to_submit: u32) -> io::Result<()> {
++    // SAFETY: no argument block is passed, and the published entries stay valid until they complete.
++    let rc = unsafe {
++        libc::syscall(libc::SYS_io_uring_enter, fd, to_submit, 0u32, 0u32, ptr::null::<libc::c_void>(), 0usize)
++    };
++    if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
++}
++
+ impl Drop for Raw {
+     fn drop(&mut self) {
+         // SAFETY: closing the ring descriptor cancels what remains. The mappings drop after.
+diff --git a/tests/colored/test_uring_http.py b/tests/colored/test_uring_http.py
+new file mode 100644
+index 0000000..ce242c5
+--- /dev/null
++++ b/tests/colored/test_uring_http.py
+@@ -0,0 +1,298 @@
++"""HTTP connections that the ring answers itself. Run this file alone, like test_uring_net.py::
++
++    python -m pytest --noconftest tests/colored/test_uring_http.py
++"""
++
++import socket
++import sys
++import time
++
++import pytest
++
++
++if sys.platform != 'linux':
++    pytest.skip('io_uring is Linux only', allow_module_level=True)
++
++import tonio
++import tonio.colored as t
++
++
++try:
++    _runtime = tonio.runtime(current_thread=True, blocking_threadpool_size=16)
++except Exception as exc:
++    pytest.skip(f'needs its own runtime: {exc}', allow_module_level=True)
++
++from tonio.colored.net.uring import Uring
++from tonio.http import HeadParser
++
++
++HOST = '127.0.0.1'
++OK = b'HTTP/1.1 200 OK'
++GET = b'GET /a HTTP/1.1\r\n\r\n'
++
++
++class Expected(Exception):
++    pass
++
++
++class Protocol:
++    """Takes over a connection and records what it was given."""
++
++    def __init__(self, transport, busy):
++        self.transport = transport
++        self.events = [('busy', busy)]
++        App.adopted.append(self)
++
++    def data_received(self, data):
++        self.events.append(('data', data))
++        self.transport.write(b'<adopted>')
++
++    def eof_received(self):
++        self.events.append(('eof', None))
++        return self.events[0][1]
++
++    def pause_writing(self):
++        self.events.append(('pause', None))
++
++    def answer(self, reply, close):
++        self.events.append(('answer', reply))
++        self.transport.write(b'<answer>')
++        self.transport.close()
++
++
++class App:
++    adopted: list[Protocol] = []
++    parked: list[object] = []
++
++    @staticmethod
++    def handler(head, body):
++        match head.path:
++            case b'/park':
++                return None
++            case b'/expected':
++                raise Expected
++            case b'/error':
++                raise ValueError('printed by the test on purpose')
++            case b'/three':
++                return OK, b'', b''
++            case b'/text':
++                return OK, 'text'
++            case b'/big':
++                return OK, bytes(2_000_000)
++        return OK, head.method + body
++
++    @staticmethod
++    def park(exchange, reply):
++        assert reply is None
++        App.parked.append(exchange)
++
++
++def reply(payload, close=False):
++    tail = b'\r\nConnection: close' if close else b''
++    return OK + b'\r\nContent-Length: %d' % len(payload) + tail + b'\r\n\r\n' + payload
++
++
++def recv_exact(c, n):
++    out = bytearray()
++    while len(out) < n:
++        chunk = c.recv(n - len(out))
++        assert chunk, bytes(out)
++        out += chunk
++    return bytes(out)
++
++
++def ask(c, request, expected):
++    c.sendall(request)
++    assert recv_exact(c, len(expected)) == expected
++
++
++def serve(client, during=None, adopt=Protocol, **options):
++    """Run `client(port)` in a thread against one ring, and return the ring's counters."""
++    App.adopted, App.parked = [], []
++
++    async def main():
++        ring = Uring(**options)
++        sock = socket.create_server((HOST, 0), backlog=128)
++        sock.setblocking(False)
++        parser = HeadParser(['transfer-encoding'], max_head=1024, max_content_length=1000)
++        ring.serve_http([sock], parser=parser, handler=App.handler, adopt=adopt, park=App.park, expected=(Expected,))
++        try:
++            if during is not None:
++                t.spawn.without_tracking(during())
++            await t.spawn_blocking(client, sock.getsockname()[1])
++            for _ in range(200):
++                if ring.open_connections() == 0:
++                    break
++                await t.sleep(0.01)
++            assert ring.open_connections() == 0
++            return ring.stats()
++        finally:
++            ring.close()
++            sock.close()
++
++    return _runtime.run_until_complete(main())
++
++
++async def answer_parked(*args):
++    while not App.parked:
++        await t.sleep(0.002)
++    await t.sleep(0.05)
++    App.parked[0].answer(*args)
++
++
++@pytest.mark.parametrize(
++    'options',
++    [{}, {'multishot': True}, {'direct': True, 'table_size': 1024, 'max_connections': 600, 'headroom': 128}],
++)
++def test_whole_requests_need_no_protocol(options):
++    def client(port):
++        with socket.create_connection((HOST, port)) as c:
++            for _ in range(5):
++                ask(c, GET, reply(b'GET'))
++                ask(c, b'POST /b HTTP/1.1\r\nContent-Length: 3\r\n\r\nxyz', reply(b'POSTxyz'))
++
++    stats = serve(client, **options)
++    assert stats['http_direct'] == 10 and stats['http_adopted'] == 0 and stats['callback_errors'] == 0
++
++
++@pytest.mark.parametrize(
++    'data',
++    [
++        b'GET /a HT',
++        GET + GET,
++        b'NOT HTTP\r\n\r\n',
++        b'GET /a HTTP/1.0\r\n\r\n',
++        b'GET /a HTTP/1.0\r\nConnection: keep-alive\r\n\r\n',
++        b'GET /a HTTP/1.1\r\nConnection: close\r\n\r\n',
++        b'POST /a HTTP/1.1\r\nContent-Length: 3\r\n\r\nxy',
++        b'POST /a HTTP/1.1\r\nContent-Length: 3\r\n\r\nxyzz',
++        b'POST /a HTTP/1.1\r\nContent-Length: 1001\r\n\r\n',
++        b'POST /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n',
++    ],
++)
++def test_anything_else_reaches_a_protocol_unchanged_and_before_the_handler(data):
++    def client(port):
++        with socket.create_connection((HOST, port)) as c:
++            ask(c, GET, reply(b'GET'))
++            ask(c, data, b'<adopted>')
++            ask(c, GET, b'<adopted>')
++
++    stats = serve(client)
++    assert stats['http_direct'] == 1 and stats['http_adopted'] == 1
++    assert App.adopted[0].events[:3] == [('busy', False), ('data', data), ('data', GET)]
++
++
++def test_a_parked_reply_goes_out_and_the_connection_stays_native():
++    def client(port):
++        with socket.create_connection((HOST, port)) as c:
++            ask(c, b'GET /park HTTP/1.1\r\n\r\n', reply(b'late'))
++            ask(c, GET, reply(b'GET'))
++
++    stats = serve(client, lambda: answer_parked([OK, b'late'], False))
++    assert stats['http_direct'] == 2 and stats['http_adopted'] == 0
++
++
++def test_a_parked_reply_can_close():
++    def client(port):
++        with socket.create_connection((HOST, port)) as c:
++            ask(c, b'GET /park HTTP/1.1\r\n\r\n', reply(b'last', close=True))
++            assert c.recv(10) == b''
++
++    serve(client, lambda: answer_parked((OK, b'last'), True))
++
++
++@pytest.mark.parametrize('more', [GET, b''])
++def test_input_behind_a_parked_reply_hands_the_connection_and_the_reply_over(more):
++    def client(port):
++        with socket.create_connection((HOST, port)) as c:
++            c.sendall(b'GET /park HTTP/1.1\r\n\r\n')
++            time.sleep(0.02)
++            if more:
++                ask(c, more, b'<adopted>')
++            else:
++                c.shutdown(socket.SHUT_WR)
++            assert recv_exact(c, 8) == b'<answer>'
++            assert c.recv(10) == b''
++
++    serve(client, lambda: answer_parked((OK, b'late'), False))
++    seen = ('data', more) if more else ('eof', None)
++    assert App.adopted[0].events[:3] == [('busy', True), seen, ('answer', (OK, b'late'))]
++
++
++@pytest.mark.parametrize('path, errors', [(b'/expected', 0), (b'/error', 1), (b'/three', 1), (b'/text', 1)])
++def test_a_failed_request_closes_only_its_connection(path, errors):
++    def client(port):
++        with socket.create_connection((HOST, port)) as a, socket.create_connection((HOST, port)) as b:
++            a.sendall(b'GET ' + path + b' HTTP/1.1\r\n\r\n')
++            assert a.recv(10) == b''
++            ask(b, GET, reply(b'GET'))
++
++    assert serve(client)['callback_errors'] == errors
++
++
++def test_a_bad_parked_reply_closes_the_connection_and_does_not_raise():
++    def client(port):
++        with socket.create_connection((HOST, port)) as c:
++            c.sendall(b'GET /park HTTP/1.1\r\n\r\n')
++            assert c.recv(10) == b''
++
++    serve(client, lambda: answer_parked((OK, None), False))
++
++
++def test_other_threads_are_refused_and_late_answers_do_nothing():
++    failures = []
++
++    def client(port):
++        with socket.create_connection((HOST, port)) as c:
++            c.sendall(b'GET /park HTTP/1.1\r\n\r\n')
++            while not App.parked:
++                time.sleep(0.002)
++            for call in (lambda: App.parked[0].answer((OK, b''), False), App.parked[0].abort):
++                with pytest.raises(RuntimeError) as caught:
++                    call()
++                failures.append(caught.value)
++
++    async def abort():
++        while len(failures) < 2:
++            await t.sleep(0.002)
++        App.parked[0].abort()
++        App.parked[0].answer((OK, b''), False)
++
++    assert serve(client, abort)['http_direct'] == 1
++    App.parked[0].answer((OK, b''), False)
++    App.parked[0].abort()
++    assert len(failures) == 2
++
++
++def test_a_full_send_queue_makes_a_protocol_that_is_told():
++    def client(port):
++        with socket.create_connection((HOST, port)) as c:
++            c.sendall(b'GET /big HTTP/1.1\r\n\r\n')
++            time.sleep(0.05)
++            expected = reply(bytes(2_000_000))
++            assert recv_exact(c, len(expected)) == expected
++
++    serve(client)
++    assert App.adopted[0].events[:2] == [('busy', False), ('pause', None)]
++
++
++def test_a_failing_adopt_closes_the_connection():
++    def adopt(transport, busy):
++        raise RuntimeError('printed by the test on purpose')
++
++    def client(port):
++        with socket.create_connection((HOST, port)) as c:
++            c.sendall(b'GET /a')
++            assert c.recv(10) == b''
++
++    assert serve(client, adopt=adopt)['callback_errors'] == 1
++
++
++def test_silent_connections_time_out():
++    def client(port):
++        with socket.create_connection((HOST, port)) as a, socket.create_connection((HOST, port)) as b:
++            ask(b, GET, reply(b'GET'))
++            assert a.recv(10) == b'' and b.recv(10) == b''
++
++    stats = serve(client, idle_timeout=0.2)
++    assert stats['idle_closed'] == 2 and stats['http_adopted'] == 0
+diff --git a/tests/colored/test_uring_net.py b/tests/colored/test_uring_net.py
+index adf3063..18035dc 100644
+--- a/tests/colored/test_uring_net.py
++++ b/tests/colored/test_uring_net.py
+@@ -1543,8 +1543,9 @@ def test_direct_spreads_over_rings_lowest_first_and_takes_no_process_descriptors
+     base, during, peak, done = run(main)
+     assert peak['rings'] == 3 and peak['table_slots'] == 3 * 64
+     assert peak['open'] == n and peak['table_used'] == n
+-    #: the accepted sockets took no process descriptor: the count only grew by the client ends
+-    assert during == base
++    #: the accepted sockets took no process descriptor: the count only grew by the client ends and by two for
++    #  each ring that opened while serving, the ring and its eventfd
++    assert during == base + 2 * (peak['rings'] - 1)
+     assert done['table_used'] == 0 and done['rejected'] == 0 and done['callback_errors'] == 0
+     assert done['accepted'] == n and done['closed'] == n
+     assert fds() == before
+@@ -1619,6 +1620,11 @@ def test_direct_full_tables_stop_accepting_and_nobody_is_reset():
+         ring = Uring(direct=True, table_size=16, max_connections=40, headroom=16, accept_depth=8, resume_gap=4)
+         sock, port = await serve_echo(ring, Reply)
+         await t.spawn_blocking(flood, port)
++        #: the last client has closed its end, and the loop may not have seen that yet
++        for _ in range(300):
++            if ring.open_connections() == 0:
++                break
++            await t.sleep(0.01)
+         stats = ring.stats()
+         ring.close()
+         sock.close()
+@@ -1631,6 +1637,117 @@ def test_direct_full_tables_stop_accepting_and_nobody_is_reset():
+     assert stats['peak_open'] <= 40 + 8
+ 
+ 
++@pytest.mark.parametrize('waits', [{}, {'wait_min': 8, 'wait_max': 0.004}])
++def test_direct_a_long_listen_queue_never_takes_more_connections_than_there_are_records(waits):
++    """Every connection waits in the listen queue before the first accept, so accepts can take many at once."""
++    n = 200
++    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
++
++    def talk(clients):
++        for i, c in enumerate(clients):
++            c.settimeout(20)
++            c.sendall(b'%d' % i)
++            assert recv_exact(c, len(b'%d' % i)) == b'%d' % i
++            c.close()
++
++    async def main():
++        ring = Uring(direct=True, table_size=8192, max_connections=30, headroom=16, accept_depth=8, **waits)
++        sock = listener()
++        clients = [socket.create_connection(sock.getsockname()) for _ in range(n)]
++        ring.serve([sock], Echo)
++        await t.spawn_blocking(talk, clients)
++        for _ in range(300):
++            if ring.open_connections() == 0:
++                break
++            await t.sleep(0.01)
++        stats = ring.stats()
++        ring.close()
++        sock.close()
++        return stats
++
++    resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, 8192), hard))
++    try:
++        stats = run(main)
++    finally:
++        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
++    assert stats['rejected'] == 0 and stats['accept_errors'] == 0 and stats['peak_open'] <= 30 + 16
++    assert stats['accepted'] == n and stats['table_used'] == 0
++
++
++def newest_first_order(requests, **options):
++    """Hold the loop while `requests` clients send one number each, and return the order of the answers."""
++    order = []
++
++    class Numbered(Echo):
++        def data_received(self, data):
++            order.append(int(data))
++            super().data_received(data)
++
++    async def main():
++        ring = Uring(**options)
++        sock, port = await serve_echo(ring, Numbered)
++        clients = [socket.create_connection((HOST, port)) for _ in range(requests)]
++        for _ in range(300):
++            if ring.open_connections() == requests:
++                break
++            await t.sleep(0.01)
++        for i, c in enumerate(clients):
++            c.sendall(b'%d' % i)
++        time.sleep(0.05)
++        for _ in range(300):
++            if len(order) == requests:
++                break
++            await t.sleep(0.01)
++        for i, c in enumerate(clients):
++            c.settimeout(5)
++            assert recv_exact(c, len(b'%d' % i)) == b'%d' % i
++            c.close()
++        ring.close()
++        sock.close()
++        return order
++
++    return run(main)
++
++
++def test_newest_first_answers_the_latest_requests_first():
++    assert newest_first_order(20, newest_first=4) == list(range(19, -1, -1))
++
++
++def test_newest_first_gives_overdue_requests_every_fourth_answer():
++    assert newest_first_order(8, newest_first=8, overdue=0) == [7, 6, 5, 0, 4, 3, 2, 1]
++
++
++def test_newest_first_keeps_the_order_within_a_connection():
++    parts = [b'%03d' % i for i in range(300)]
++
++    def client(port):
++        with socket.create_connection((HOST, port)) as c:
++            c.settimeout(20)
++            c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
++            for part in parts:
++                c.sendall(part)
++            return recv_exact(c, 3 * len(parts))
++
++    async def main():
++        ring = Uring(newest_first=2, multishot=True)
++        sock, port = await serve_echo(ring, Echo)
++        got = await t.spawn_blocking(client, port)
++        ring.close()
++        sock.close()
++        return got
++
++    assert run(main) == b''.join(parts)
++
++
++@pytest.mark.parametrize('overdue', [-1.0, float('nan')])
++def test_overdue_must_be_a_time(overdue):
++    async def main():
++        with pytest.raises(ValueError, match='overdue'):
++            Uring(newest_first=1, overdue=overdue)
++
++    run(main)
++
++
+ def test_direct_slots_are_reused_across_churn_and_close_releases_them():
+     rounds = 600
+ 
+@@ -1746,7 +1863,7 @@ def test_direct_default_table_follows_the_soft_descriptor_limit():
+     async def main():
+         resource.setrlimit(resource.RLIMIT_NOFILE, (4096, hard))
+         try:
+-            ring = Uring(direct=True, max_connections=5000, headroom=64, accept_depth=8)
++            ring = Uring(direct=True, max_connections=5000, headroom=64, accept_depth=8, open_rings=True)
+             stats = ring.stats()
+             ring.close()
+             return stats
+@@ -1754,7 +1871,8 @@ def test_direct_default_table_follows_the_soft_descriptor_limit():
+             resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+ 
+     stats = run(main)
+-    assert stats['rings'] == 2 and stats['table_slots'] == 2 * 4096
++    #: the second ring opens only when connections need it
++    assert stats['rings'] == 1 and stats['table_slots'] == 4096
+ 
+ 
+ def test_direct_a_connection_on_a_later_ring_wakes_a_sleeping_loop():
+@@ -1781,7 +1899,8 @@ def test_direct_a_connection_on_a_later_ring_wakes_a_sleeping_loop():
+         return stats
+ 
+     stats = run(main)
+-    assert stats['rings'] == 3 and answered and answered[0] < 0.25
++    #: the first ring keeps an eighth of its 64 entries free, so the last of the 70 is on the second one
++    assert stats['rings'] == 2 and answered and answered[0] < 0.25
+ 
+ 
+ def test_accept_out_of_descriptors_probes_with_one_accept_and_recovers_when_descriptors_return():
+@@ -1812,3 +1931,160 @@ def test_accept_out_of_descriptors_probes_with_one_accept_and_recovers_when_desc
+     assert starved['accept_errors'] <= 8 + 25
+     assert line.strip() == f'ECHOED {n}'
+     assert end['rejected'] == 0
++
++
++# ---------------------------------------------------------------------------------------
++# Renewed receives. On Linux 6.8 one armed receive keeps every connection closed after it in memory.
++# ---------------------------------------------------------------------------------------
++
++
++def tcp_sockets() -> int:
++    """TCP sockets the kernel holds memory for, closed ones included."""
++    with open('/proc/net/sockstat') as f:
++        words = next(line for line in f if line.startswith('TCP:')).split()
++    return int(words[words.index('alloc') + 1])
++
++
++@pytest.mark.parametrize('multishot', [False, True])
++@pytest.mark.parametrize('kind', ['callback', 'stream'])
++def test_closed_connections_leave_memory_while_others_stay_idle(kind, multishot):
++    silent, rounds, after = 60, 6000, 500
++
++    def churn(port):
++        idle = [socket.create_connection((HOST, port)) for _ in range(silent)]
++        for i, c in enumerate(idle):
++            c.sendall(b'first%d' % i)
++            assert recv_exact(c, len(b'first%d' % i)) == b'first%d' % i
++        before = tcp_sockets()
++        for _ in range(rounds):
++            with socket.create_connection((HOST, port)) as c:
++                #: a reset leaves no closed connection behind on the client's side
++                c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
++                c.sendall(b'x')
++                assert recv_exact(c, 1) == b'x'
++        time.sleep(1)
++        grown = tcp_sockets() - before
++        for i, c in enumerate(idle):
++            c.sendall(b'again%d' % i)
++            assert recv_exact(c, len(b'again%d' % i)) == b'again%d' % i
++            c.close()
++        return grown
++
++    async def main():
++        #: a table this small puts the silent connections on several rings
++        ring = Uring(
++            direct=True,
++            table_size=32,
++            max_connections=100,
++            headroom=16,
++            accept_depth=8,
++            multishot=multishot,
++            renew_after=after,
++        )
++        if kind == 'stream':
++            server = await Served(ring, echo_handler).start()
++            grown = await t.spawn_blocking(churn, server.port)
++        else:
++            sock, port = await serve_echo(ring, Echo)
++            grown = await t.spawn_blocking(churn, port)
++        stats = ring.stats()
++        if kind == 'stream':
++            await server.stop()
++        else:
++            ring.close()
++            sock.close()
++        return grown, stats
++
++    grown, stats = run(main)
++    assert stats['rings'] > 1 and stats['renewed'] >= silent * (rounds // after - 2), stats
++    assert stats['rejected'] == 0 and stats['callback_errors'] == 0
++    assert grown < 3 * after, grown
++
++
++def test_receives_are_not_renewed_without_closes_or_with_zero():
++    def churn(port):
++        with socket.create_connection((HOST, port)) as idle:
++            idle.sendall(b'x')
++            assert recv_exact(idle, 1) == b'x'
++            for _ in range(300):
++                with socket.create_connection((HOST, port)) as c:
++                    c.sendall(b'x')
++                    assert recv_exact(c, 1) == b'x'
++
++    async def main():
++        out = []
++        for after in (0, 1000, 100):
++            ring = Uring(
++                direct=True,
++                table_size=32,
++                max_connections=40,
++                headroom=16,
++                accept_depth=8,
++                multishot=True,
++                renew_after=after,
++            )
++            sock, port = await serve_echo(ring, Echo)
++            await t.spawn_blocking(churn, port)
++            out.append(ring.stats()['renewed'])
++            ring.close()
++            sock.close()
++        return out
++
++    never, few, often = run(main)
++    assert never == 0 and few == 0 and often > 0
++
++
++def test_pause_reading_stops_a_multishot_receive_on_every_ring():
++    seen: dict[bytes, list[bytes]] = {}
++    transports = {}
++
++    class Pausing:
++        def __init__(self, tr):
++            self.tr = tr
++            self.name = b''
++
++        def data_received(self, data):
++            if not self.name:
++                self.name = data
++                seen[data] = []
++                transports[data] = self.tr
++                self.tr.pause_reading()
++                self.tr.write(b'k')
++            else:
++                seen[self.name].append(data)
++
++        def connection_lost(self, exc):
++            pass
++
++    clients = []
++
++    def connect(port):
++        for i in range(60):
++            c = socket.create_connection((HOST, port))
++            clients.append(c)
++            c.sendall(b'%03d' % i)
++            assert recv_exact(c, 1) == b'k'
++        time.sleep(0.2)
++        for c in clients:
++            c.sendall(b'later')
++        time.sleep(0.3)
++
++    async def main():
++        ring = Uring(direct=True, table_size=32, max_connections=100, headroom=16, accept_depth=8, multishot=True)
++        sock, port = await serve_echo(ring, Pausing)
++        await t.spawn_blocking(connect, port)
++        while_paused = [name for name, data in seen.items() if data]
++        for tr in transports.values():
++            tr.resume_reading()
++        await t.sleep(0.3)
++        stats = ring.stats()
++        ring.close()
++        sock.close()
++        for c in clients:
++            c.close()
++        return while_paused, stats
++
++    while_paused, stats = run(main)
++    assert stats['rings'] > 1
++    assert while_paused == []
++    assert len(seen) == 60 and all(b''.join(data) == b'later' for data in seen.values())
+diff --git a/tonio/_tonio.pyi b/tonio/_tonio.pyi
+index 39f76d9..aaa2a14 100644
+--- a/tonio/_tonio.pyi
++++ b/tonio/_tonio.pyi
+@@ -1,6 +1,6 @@
+ import sys
+ from socket import SocketType as _SocketType
+-from collections.abc import Awaitable, Callable, Coroutine, Generator, Sequence
++from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Sequence
+ from typing import Any, Literal, Self, TypeVar
+ 
+ _T = TypeVar('_T')
+@@ -325,6 +325,10 @@ class UringAcceptor:
+     def close(self) -> None: ...
+     def queued(self) -> int: ...
+ 
++class HttpExchange:
++    def answer(self, reply: Iterable[bytes], close: bool) -> None: ...
++    def abort(self) -> None: ...
++
+ class UringServer:
+     def close(self) -> None: ...
+     def pause(self) -> None: ...
+@@ -362,8 +366,22 @@ class Uring:
+         direct: bool = False,
+         table_size: int | None = None,
+         lazy_rings: bool = False,
++        renew_after: int = 32768,
++        open_rings: bool = False,
++        newest_first: int = 0,
++        overdue: float = 8.0,
+     ): ...
+     def serve(self, sockets: Any, factory: Callable[[Transport], Any]) -> UringServer: ...
++    def serve_http(
++        self,
++        sockets: Any,
++        *,
++        parser: HeadParser,
++        handler: Callable[[Head, bytes], Any],
++        adopt: Callable[[Transport, bool], Any],
++        park: Callable[[HttpExchange, Any], Any],
++        expected: tuple[type[BaseException], ...],
++    ) -> UringServer: ...
+     def listen(self, sockets: Any) -> UringAcceptor: ...
+     def stats(self) -> dict[str, int]: ...
+     def open_connections(self) -> int: ...
+diff --git a/tonio/colored/net/uring.py b/tonio/colored/net/uring.py
+index 6e07deb..e2a0ba1 100644
+--- a/tonio/colored/net/uring.py
++++ b/tonio/colored/net/uring.py
+@@ -27,6 +27,10 @@ Callbacks use a protocol like asyncio's ``Protocol``::
+ Optional protocol methods are ``eof_received`` (return true to stay open for writing),
+ ``connection_lost``, ``pause_writing`` and ``resume_writing``. Every call must come from the
+ runtime thread. Writes queue as ring entries and leave together at the end of the loop turn.
++
++``ring.serve_http`` answers whole HTTP/1.1 requests with one call to a handler and no object per
++connection. It makes a protocol only for a connection that needs more, such as a request that
++arrives in parts. `goroutines.serve_http` shows how to use it.
+ """
+ 
+ import errno
+@@ -37,6 +41,7 @@ from collections.abc import Awaitable
+ import tonio.colored as t
+ 
+ from ..._tonio import (
++    HttpExchange as HttpExchange,
+     Transport as Transport,
+     Uring as Uring,
+     UringAcceptor as UringAcceptor,
+@@ -47,6 +52,7 @@ from ..._tonio import (
+ 
+ 
+ __all__ = [
++    'HttpExchange',
+     'Transport',
+     'Uring',
+     'UringAcceptor',
+@@ -90,6 +96,8 @@ async def listen_sockets(port: int, *, host: str, listeners: int = 1) -> list[so
+             # Accepted sockets inherit this on Linux. No call per connection.
+             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+             sock.listen(4096)
++            # Accepted sockets acknowledge a request together with its reply. listen() resets this, so it comes after.
++            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_QUICKACK, 0)
+             socks.append(sock)
+             if port == 0:
+                 port = sock.getsockname()[1]
+@@ -140,6 +148,7 @@ async def listen(
+     wait_min: int = 1,
+     wait_max: float | None = None,
+     lazy_rings: bool = False,
++    open_rings: bool = False,
+ ) -> list[UringListener]:
+     """Create this thread's ring and listen on it. One listener serves every address of the host.
+ 
+@@ -154,6 +163,9 @@ async def listen(
+     The loop checks for ready completions on every ring before it waits on the first ring.
+     A completion that arrives during the wait may still need the next pass.
+ 
++    With ``open_rings=True`` every ring ``max_connections`` needs is opened now, not while serving. That takes
++    memory for rings that may stay empty.
++
+     With ``direct=True`` accepted sockets are io_uring direct descriptors: they live in fixed-file tables
+     of the rings, not in the process descriptor table, so ``max_connections`` may exceed ``RLIMIT_NOFILE``.
+     The kernel refuses a table larger than the soft ``RLIMIT_NOFILE`` (io_sqe_files_register), so each ring
+@@ -173,6 +185,7 @@ async def listen(
+             wait_min=wait_min,
+             wait_max=wait_max,
+             lazy_rings=lazy_rings,
++            open_rings=open_rings,
+         )
+     except OSError as exc:
+         raise RuntimeError(f'io_uring is not available here: {exc}') from exc
