@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run arms one after another on one CPU through the official load shape: a 60 s ramp and a hold, both counted.
-# sudo bash rampcheck/run.sh ORDER USERS HOLD_S TARGET DISK_MB PROFILE. ORDER is a comma separated list of arms
+# sudo bash rampcheck/run.sh ORDER USERS HOLD_S TARGET DISK_MB PROFILE [CLIMB]. ORDER is a comma separated list of arms
 # BUILD:CHANGES, where build.sh made BUILD and arm.py lists CHANGES. An arm can end
 # in @N to run with N users. A first round measures how busy the CPU is without help. The later rounds take enough of the CPU away
 # to make it TARGET percent busy in the hold. DISK_MB limits the disk in MB/s, and 0 means no limit.
@@ -8,7 +8,7 @@
 set -Eeuo pipefail
 trap 'echo "Failed at line $LINENO, status $?"' ERR
 trap 'kill $(jobs -p) 2>/dev/null || :' EXIT
-order=$1 users=$2 hold=$3 target=$4 disk=$5 profile=$6 burn=0
+order=$1 users=$2 hold=$3 target=$4 disk=$5 profile=$6 climb=${7:-0} burn=0
 here=$(cd "$(dirname "$0")" && pwd)
 echo "SETTINGS order=$order users=$users hold=$hold target=$target disk=$disk kernel=$(uname -r) io_uring_disabled=$(cat /proc/sys/kernel/io_uring_disabled) cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1) threads_per_core=$(lscpu | sed -n 's/^Thread(s) per core: *//p')"
 systemctl stop apt-daily.timer apt-daily-upgrade.timer unattended-upgrades docker containerd 2>/dev/null || :
@@ -28,6 +28,7 @@ if (( disk )); then
     for side in Read Write; do limits+=("--property=IO${side}BandwidthMax=/srv ${disk}M" "--property=IO${side}IOPSMax=/srv 16000"); done
 fi
 round=0
+if (( climb )); then climb_limit=400000; fi
 all_users=$users
 for item in base:v5 ${order//,/ }; do
     arm=${item%@*} users=$all_users; if [[ $item == *@* ]]; then users=${item#*@}; fi
@@ -40,7 +41,7 @@ for item in base:v5 ${order//,/ }; do
     systemd-run --quiet --unit="$unit" --uid=deploy --gid=deploy --property=Type=exec --property=LimitNOFILE=65535 \
         "${limits[@]}" --property=MemoryMax=1750M --property=MemorySwapMax=0 --property=NetworkNamespacePath=/run/netns/server \
         --property="StandardOutput=truncate:/tmp/server-$round" --property=StandardError=inherit taskset -c 0 \
-        env HOME=/home/deploy JWT_SECRET=twelve-dollar-challenge HOST=0.0.0.0 PORT=3000 SQLITE_PATH="$db" \
+        env HOME=/home/deploy JWT_SECRET=twelve-dollar-challenge HOST=0.0.0.0 PORT=3000 SQLITE_PATH="$db" OPEN_LIMIT="${climb_limit:-300000}" \
         PYTHONPATH="$entry" "${extra[@]}" "$entry/.venv/bin/python" -X gil=0 "$place/server.py"
     for _ in {1..120}; do ip netns exec users curl -sf --max-time 1 http://10.9.200.1:3000/health >/dev/null && break; sleep 0.5; done
     if (( burn )); then systemd-run --quiet --unit="burn-$round" python3 "$here/burn.py" "$burn"; fi
@@ -50,16 +51,25 @@ for item in base:v5 ${order//,/ }; do
             (sleep "$at"; taskset -c 1 perf record -q -g -C 0 -F 1999 -e cpu-clock -o "/tmp/perf-$round-$at" -- sleep 10 >/dev/null 2>&1) &
         done
     fi
+    shape=(-paced -n="$users" -warm=60s -duration="${hold}s")
+    # A climb adds 4,000 users per second, as the 240,000 user test does, until the server falls behind.
+    if (( climb && round > 1 )); then shape=(-paced -n="$climb" -warm="$((climb / 4000))s" -duration=30s -break=500); fi
     systemd-run --quiet --wait --pipe --expand-environment=no --unit="users-$round" --property=LimitNOFILE=1000000 \
         --property=NetworkNamespacePath=/run/netns/users unshare -m bash -euc '
         read -r record </proc/self/cgroup
         mount --bind "/sys/fs/cgroup${record#0::}" /sys/fs/cgroup
         export TARGET=10.9.200.1:3000 SOURCE=10.9.0 GOMEMLIMIT=5000MiB
-        exec taskset -c 1-3 /srv/data/load "$@"' _ -paced -n="$users" -warm=60s -duration="${hold}s" -seed="$((100 + round))" \
+        exec taskset -c 1-3 /srv/data/load "$@"' _ "${shape[@]}" -seed="$((100 + round))" \
         >"/tmp/users-$round" 2>&1 || echo "round $round: the load client stopped early"
     kill "$busy" || :
     pid=$(systemctl show -p MainPID --value "$unit")
-    echo "MEM round=$round arm=$arm $(awk '/^(Rss|Anonymous|AnonHugePages):/{printf "%s%dMB ", $1, $2 / 1024}' "/proc/$pid/smaps_rollup") $(grep -E '^(sock|slab|kernel) ' "/sys/fs/cgroup/system.slice/$unit.service/memory.stat" | awk '{printf "%s:%dMB ", $1, $2 / 1048576}')"
+    if (( pid == 0 )); then
+        echo "DEAD round=$round arm=$item $(systemctl show -p Result -p ExecMainStatus "$unit" | tr '\n' ' ') $(dmesg | grep -iE 'out of memory|oom-kill' | tail -1 | cut -c1-200)"
+        tail -5 "/tmp/server-$round"; if (( burn )); then systemctl stop "burn-$round" || :; fi; systemctl reset-failed "$unit" || :; sleep 5
+        continue
+    fi
+    echo "BREAKS round=$round arm=$item burn=$burn $(grep '^BREAK ' "/tmp/users-$round" || :)"
+    echo "MEM round=$round arm=$arm $(awk '/^(Rss|Anonymous|AnonHugePages):/{printf "%s%dMB ", $1, $2 / 1024}' "/proc/$pid/smaps_rollup" 2>/dev/null || :) $(grep -E '^(sock|slab|kernel) ' "/sys/fs/cgroup/system.slice/$unit.service/memory.stat" | awk '{printf "%s:%dMB ", $1, $2 / 1048576}')"
     grep 'opened ring' "/tmp/server-$round" | sed "s/^/RING round=$round /" || :
     used=$(awk '/^usage_usec/{print $2}' "/sys/fs/cgroup/system.slice/$unit.service/cpu.stat")
     peak=$(cat "/sys/fs/cgroup/system.slice/$unit.service/memory.peak")

@@ -151,7 +151,11 @@ func (w *workload) recordLag(due, now time.Time) {
 // Progress windows count completions. Final results count requests by start time.
 func (w *workload) progress(stop <-chan struct{}, done chan<- struct{}) {
 	defer close(done)
-	ticker := time.NewTicker(2 * time.Second)
+	every, calm, slow := 2*time.Second, w.active.Load(), 0
+	if breakOver > 0 {
+		every = time.Second
+	}
+	ticker := time.NewTicker(every)
 	defer ticker.Stop()
 	last := w.begin.Add(-w.ramp)
 	for {
@@ -186,6 +190,21 @@ func (w *workload) progress(stop <-chan struct{}, done chan<- struct{}) {
 				}
 			}
 			fmt.Printf("tick s=%.1f users=%d open=%d rps=%.1f errors=%d p95=%.2f p99=%.2f client=%d free=%d lag_p99_us=%d lag_max_us=%d\n", now.Sub(w.begin).Seconds(), w.active.Load(), w.open.Load(), float64(window.latency.count)/now.Sub(last).Seconds(), window.failures, float64(window.latency.percentile(95))/1000, float64(window.latency.percentile(99))/1000, used>>20, (available-reclaimable)>>10, window.lag.percentile(99), window.lag.max)
+			if breakOver > 0 {
+				if now.After(w.begin) {
+					fmt.Printf("BREAK users=none ramp=%d\n", w.active.Load())
+					os.Exit(0)
+				}
+				p95 := float64(window.latency.percentile(95)) / 1000
+				// Almost no replies in a second means that the server has stopped, whatever the few replies took.
+				answered := float64(window.latency.count)/now.Sub(last).Seconds() > float64(w.active.Load())/40
+				if p95 <= breakOver && (answered || w.active.Load() < 20000) && window.failures == 0 {
+					calm, slow = w.active.Load(), 0
+				} else if slow++; slow == 3 {
+					fmt.Printf("BREAK users=%d p95=%.0f errors=%d\n", calm, p95, window.failures)
+					os.Exit(0)
+				}
+			}
 			if used > 6000<<20 || available-reclaimable < 1536*1024 {
 				panic("load generator memory guard")
 			}
@@ -527,6 +546,8 @@ func cpuStats() (used, throttled int64) {
 	return
 }
 
+var breakOver float64
+
 func validate(n int, paced bool, ramp, duration time.Duration) {
 	if n < 1 || n > 600000 || duration <= 0 || ramp < 0 {
 		panic("choose 1 to 600000 loopback users and a positive sample time")
@@ -541,6 +562,7 @@ func main() {
 	n := flag.Int("n", 64, "number of local virtual users, not open sockets")
 	duration := flag.Duration("duration", 8*time.Second, "sample window")
 	flag.DurationVar(&w.ramp, "warm", 3*time.Second, "warm-up time")
+	flag.Float64Var(&breakOver, "break", 0, "stop when p95 stays above this many ms for three seconds in a row, or when the ramp ends")
 	flag.BoolVar(&w.paced, "paced", false, "stagger arrivals and use think times")
 	flag.Float64Var(&thinkScale, "scale", 1.0, "multiply every think time")
 	flag.Float64Var(&freshP, "fresh", 0.0, "probability that a request asks the server to close the connection")
