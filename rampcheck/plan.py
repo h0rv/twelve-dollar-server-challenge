@@ -58,7 +58,10 @@ V5 = LEAN.split(":")[0] + ":v5"
 #: the ring answers whole HTTP requests with one call into Python. `off` is the same build without the switch.
 OFF = LEAN.replace("+kernel3:", "+kernel3+kernel4+native:")
 NATIVE = f"{OFF}+nativehttp"
-jobs = machines(6, "native", OFF, NATIVE, base=LEAN, shape="full")
+DIRECT = NATIVE.replace("+native:", "+kernel5+native+closing:")
+#: the same server on other builds of CPython 3.15.3. The ones with the GIL only measure what free threading costs.
+PYV3, OWN, GIL = (DIRECT.replace("+closing:", f"+closing+{words}:") for words in ("pyv3", "own+bolt", "gil"))
+jobs = machines(6, "python", PYV3, OWN, f"{GIL}+mimalloc", f"{GIL}+mimalloc+jit", base=DIRECT, shape="full")
 HERE = Path(__file__).parent
 ENTRY = HERE.parent / "submissions/python-goroutines-iouring-v5-h0rv"
 #: the files that each word of a build's name uses, so that a build is made again only when one of them changes
@@ -67,7 +70,12 @@ USES = {
     "lab": ["patches/rings.patch", "patches/lab.patch", "patches/rings.goroutines.patch", "patches/wal_vfs.h"],
     "btree": ["patches/btree.entry.patch"],
     "later": ["patches/later.goroutines.patch"], "layout": ["patches/layout.goroutines.patch"],
-    "native": ["patches/native.goroutines.patch"],
+    "native": ["patches/native.goroutines.patch"], "closing": ["patches/closing.goroutines.patch"],
+}
+
+USES |= {
+    "gil": ["patches/gil.tonio.patch", "patches/gil.goroutines.patch"], "pyv3": [], "bolt": [],
+    "own": ["cpython.sh", "pgo_python.py", "arm.py", "python_words.py", "../schema.sql"],
 }
 
 

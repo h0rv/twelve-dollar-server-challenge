@@ -1,0 +1,34 @@
+diff --git i/src/lib.rs w/src/lib.rs
+index 4a31da9..886ad9c 100644
+--- i/src/lib.rs
++++ w/src/lib.rs
+@@ -73,8 +73,14 @@ fn set_runtime(py: Python<'_>, runtime: Py<runtime::Runtime>) -> PyResult<()> {
+ 
+ #[cfg(not(Py_GIL_DISABLED))]
+ #[pyfunction]
+-fn set_runtime(_py: Python<'_>, _runtime: Py<runtime::Runtime>) -> PyResult<()> {
+-    Err(pyo3::exceptions::PyRuntimeError::new_err("GIL detected"))
++fn set_runtime(py: Python<'_>, runtime: Py<runtime::Runtime>) -> PyResult<()> {
++    //: with the GIL, worker threads would only take turns. The runtime on the calling thread has none.
++    if runtime.get().threads_cb != 0 {
++        return Err(pyo3::exceptions::PyRuntimeError::new_err("GIL detected"));
++    }
++    RUNTIME
++        .set(py, runtime)
++        .map_err(|_| errors::RuntimeAlreadyInitializedError::new_err(()))
+ }
+ 
+ /// Identify the current OS thread, not the origin of a migrating coroutine.
+diff --git i/src/runtime.rs w/src/runtime.rs
+index 1aad8c9..1418741 100644
+--- i/src/runtime.rs
++++ w/src/runtime.rs
+@@ -82,7 +82,7 @@ pub struct Runtime {
+     stopping: atomic::AtomicBool,
+     ssock_r: arc_swap::ArcSwap<Py<PyAny>>,
+     ssock_w: arc_swap::ArcSwap<Py<PyAny>>,
+-    threads_cb: usize,
++    pub(crate) threads_cb: usize,
+     use_pyctx: bool,
+     //: the epoll descriptor of the running poller, or -1
+     io_fd: atomic::AtomicI32,

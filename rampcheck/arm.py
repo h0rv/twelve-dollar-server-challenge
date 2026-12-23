@@ -25,6 +25,8 @@ CHANGES = {
 }
 
 CHANGES |= PYTHON_WORDS
+#: cost.sh and run.sh turn these on, in a gil build
+CHANGES |= {"jit": [], "mimalloc": []}
 arm, source, target = sys.argv[1:]
 text = Path(source).read_text()
 names = [] if arm == "v5" else ["gc", "wait", "window", "ckpt"] if arm == "all" else arm.split("+")

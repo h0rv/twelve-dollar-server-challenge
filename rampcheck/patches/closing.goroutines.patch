@@ -1,8 +1,23 @@
-diff --git c/src/goroutines/_http.py i/src/goroutines/_http.py
-index 1281277..e700e15 100644
---- c/src/goroutines/_http.py
-+++ i/src/goroutines/_http.py
-@@ -230,7 +230,7 @@ class _Connection:
+diff --git a/src/goroutines/_http.py b/src/goroutines/_http.py
+index f630e65..e700e15 100644
+--- a/src/goroutines/_http.py
++++ b/src/goroutines/_http.py
+@@ -61,10 +61,13 @@ class Later:
+             self._close = close
+ 
+     def __await__(self) -> Generator[object, None, Reply]:
++        return self._wait().__await__()
++
++    async def _wait(self) -> Reply:
+         if self._reply is None:
+             if self._event is None:
+                 self._event = t.Event()
+-            yield from self._event.wait().__await__()
++            await self._event.wait()
+         assert self._reply is not None
+         return self._reply
+ 
+@@ -227,7 +230,7 @@ class _Connection:
          self.plain = not buf and self.head is None and not self.stalled
  
      def eof_received(self) -> bool:
@@ -11,7 +26,7 @@ index 1281277..e700e15 100644
              self.eof = True
              return True
          return False
-@@ -249,8 +249,14 @@ class _Connection:
+@@ -246,8 +249,14 @@ class _Connection:
  
      def resume_writing(self) -> None:
          self.stalled = False
@@ -27,10 +42,33 @@ index 1281277..e700e15 100644
  
      def _run(self) -> None:
          buf, self.buf = self.buf, b""
-diff --git c/tests/test_serve_http_native.py i/tests/test_serve_http_native.py
+@@ -299,7 +308,7 @@ class _Connection:
+         self.plain = False
+         self.buf = b""
+         if buf:
+-            self.drains = 0
++            self._drain()
+         else:
+             self.transport.close()
+ 
+@@ -310,7 +319,13 @@ class _Connection:
+             self.paused = False
+             self.transport.resume_reading()
+         self.transport.write(self.config.refusal)
++        self._drain()
++
++    def _drain(self) -> None:
+         self.drains = 0
++        if self.eof:
++            #: the client's input has ended already, so nothing else would close the connection
++            self.transport.close()
+ 
+ 
+ async def _stream_loop(config: _Config, conn: Connection) -> None:
+diff --git a/tests/test_serve_http_native.py b/tests/test_serve_http_native.py
 index bffd356..1ff9c36 100644
---- c/tests/test_serve_http_native.py
-+++ i/tests/test_serve_http_native.py
+--- a/tests/test_serve_http_native.py
++++ b/tests/test_serve_http_native.py
 @@ -293,6 +293,36 @@ def test_a_slow_reader_of_big_replies_gets_all_of_them(monkeypatch: pytest.Monke
      assert stats["http_adopted"] == 1
  
@@ -68,10 +106,10 @@ index bffd356..1ff9c36 100644
  def test_idle_clients_are_closed_in_the_same_way(monkeypatch: pytest.MonkeyPatch) -> None:
      def client(port: int) -> list[bytes]:
          seen = []
-diff --git c/tests/test_serve_uring.py i/tests/test_serve_uring.py
+diff --git a/tests/test_serve_uring.py b/tests/test_serve_uring.py
 index 9631041..374f996 100644
---- c/tests/test_serve_uring.py
-+++ i/tests/test_serve_uring.py
+--- a/tests/test_serve_uring.py
++++ b/tests/test_serve_uring.py
 @@ -189,7 +189,8 @@ def test_reset_while_the_handler_sends_does_not_stop_serve(backend: _net.Backend
      outcome: list[object] = []
  

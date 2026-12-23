@@ -39,6 +39,10 @@ for item in base:v5 ${order//,/ }; do
     arm=${item%@*} users=$all_users; if [[ $item == *@* ]]; then users=${item#*@}; fi
     entry=/srv/entries/${arm%%:*} changes=${arm#*:} place=/srv/arms/${arm/:/-}
     extra=("TONIO_LAB=${changes//+/,}" "ENTRY_LAB=${changes//+/,}"); if [[ $changes == *thp* ]]; then extra+=(MIMALLOC_ALLOW_LARGE_OS_PAGES=1 GLIBC_TUNABLES=glibc.malloc.hugetlb=1); fi
+    # The regular Python refuses the switch that turns the GIL off, and only it has the JIT.
+    gil=(-X gil=0); if [[ +${arm%%:*}+ == *+gil+* ]]; then gil=(); fi
+    if [[ +$changes+ == *+jit+* ]]; then [[ ${#gil[@]} == 0 ]] || { echo "jit needs a gil build: $arm"; exit 1; }; extra+=(PYTHON_JIT=1); fi
+    if [[ +$changes+ == *+mimalloc+* ]]; then extra+=(PYTHONMALLOC=mimalloc); fi
     round=$((round + 1)); unit=server-$round; db=/srv/run/feed.db
     mkdir -p "$place" /srv/run
     python3 "$here/arm.py" "$changes" "$entry/server.py" "$place/server.py"
@@ -48,7 +52,7 @@ for item in base:v5 ${order//,/ }; do
         "${limits[@]}" --property=MemoryMax="$cap" --property=MemorySwapMax=0 --property=NetworkNamespacePath=/run/netns/server \
         --property="StandardOutput=truncate:/tmp/server-$round" --property=StandardError=inherit taskset -c 0 \
         env HOME=/home/deploy JWT_SECRET=twelve-dollar-challenge HOST=0.0.0.0 PORT=3000 SQLITE_PATH="$db" OPEN_LIMIT="${climb_limit:-340000}" \
-        PYTHONPATH="$entry" "${extra[@]}" "$entry/.venv/bin/python" -X gil=0 "$place/server.py"
+        PYTHONPATH="$entry" "${extra[@]}" "$entry/.venv/bin/python" "${gil[@]}" "$place/server.py"
     for _ in {1..120}; do ip netns exec users curl -sf --max-time 1 http://10.9.200.1:3000/health >/dev/null && break; sleep 0.5; done
     if (( burn )); then systemd-run --quiet --unit="burn-$round" python3 "$here/burn.py" "$burn"; fi
     python3 "$here/busy.py" >"/tmp/busy-$round" & busy=$!

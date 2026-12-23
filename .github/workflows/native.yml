@@ -2,7 +2,7 @@ name: native http tests
 on:
   push:
     branches: [bench/ramp]
-    paths: ['rampcheck/patches/**', 'rampcheck/native/**', '.github/workflows/native.yml']
+    paths: ['rampcheck/patches/**', '.github/workflows/native.yml']
 permissions:
   contents: read
 
@@ -28,11 +28,10 @@ jobs:
           case ${{ matrix.name }} in
               untouched) tonio='' gor='' ;;
               previous) tonio='rings lab kernel kernel2 kernel3' gor='rings later' ;;
-              native) tonio='rings lab kernel kernel2 kernel3 kernel4' gor='rings later native' ;;
+              native) tonio='rings lab kernel kernel2 kernel3 kernel4 kernel5' gor='rings later native closing' ;;
           esac
           for p in $tonio; do git -C tonio apply --index "$PWD/ramp/rampcheck/patches/$p.patch"; done
           for p in $gor; do git -C gor apply --index "$PWD/ramp/rampcheck/patches/$p.goroutines.patch"; done
-          if [ ${{ matrix.name }} = native ]; then git -C gor apply --index "$PWD/ramp/rampcheck/native/"closing{,2}.goroutines.patch; git -C tonio apply --index "$PWD/ramp/rampcheck/native/kernel5.patch"; fi
           curl -LsSf https://astral.sh/uv/install.sh | sh
           export PATH="$HOME/.local/bin:$PATH"
           uv venv -q --managed-python --python 3.15.3t .venv

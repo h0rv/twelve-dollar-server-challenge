@@ -16,11 +16,25 @@ patched() { # LIBRARY VARIABLE URL PATCH: commit the patch on top of the pinned 
     sed -i "s/^$2_REV=.*/$2_REV=$(git -C "$tree" rev-parse HEAD)/" "$dir/build.sh"
     env+=("$2_GIT=file://$tree")
 }
+# gil is the regular CPython, which also has the JIT. pyv3 is uv's build for newer x86 processors.
+if [[ +$name+ == *+gil+* || +$name+ == *+pyv3+* ]]; then
+    python=3.15.3+freethreaded; if [[ +$name+ == *+gil+* ]]; then python=3.15.3; fi
+    cpu=x86_64; if [[ +$name+ == *+pyv3+* ]]; then cpu=x86_64_v3; fi
+    sed -i "s/--python 3.15.3t /--python cpython-$python-linux-$cpu-gnu /" "$dir/build.sh"; grep -q "linux-$cpu-gnu" "$dir/build.sh"
+fi
 # These switches change the function that lab changes as well, so they come first.
 if [[ +$name+ == *+btree+* ]]; then git -C "$dir" apply "$here/patches/btree.entry.patch"; grep -q 'lab_read();' "$dir/btreedb.c"; fi
 for word in ${name//+/ }; do
     case $word in
-        base | btree) ;;
+        base | btree | pyv3 | bolt) ;;
+        gil) # The GIL is on, and one thread runs everything. This arm only measures what free threading costs.
+            patched tonio TONIO https://github.com/h0rv/tonio.git gil.tonio
+            patched goroutines GOROUTINES https://github.com/h0rv/python-goroutines.git gil.goroutines
+            sed -i -e 's/ -X gil=0//' -e 's/assert not sys._is_gil_enabled();/assert sys._is_gil_enabled() and sys._jit.is_available();/' "$dir/build.sh" "$dir/start.sh"
+            if grep -q 'gil=0' "$dir/build.sh"; then exit 1; fi; grep -q 'assert sys._is_gil_enabled()' "$dir/build.sh" ;;
+        own) # a free-threaded CPython compiled here, after the entry
+            if [[ +$name+ == *+gil+* || +$name+ == *+pyv3+* ]]; then echo "own does not go with gil or pyv3"; exit 1; fi
+            apt-get update -qq; apt-get install -y -qq --no-install-recommends clang-20 libclang-rt-20-dev lld-20 llvm-20 bolt-20 libssl-dev zlib1g-dev time >/dev/null ;;
         # The box would use its own CPU's instructions. The runners differ, so this uses what they all have.
         v3) env+=('RUSTFLAGS=--cfg pyo3_disable_reference_pool -C target-cpu=x86-64-v3'); sed -i 's/^flags=(-O3 /&-march=x86-64-v3 /' "$dir/build.sh"; grep -q 'march=x86-64-v3' "$dir/build.sh" ;;
         alloc) sed -i 's/maturin.build-args=--locked/maturin.build-args="--locked --features mimalloc"/' "$dir/build.sh"; grep -q 'features mimalloc' "$dir/build.sh" ;;
@@ -33,7 +47,7 @@ for word in ${name//+/ }; do
             sed -i -e 's/^static int module_exec(PyObject \*m) {/#include "wal_vfs.h"\n&/' -e 's/^    Error = PyErr_NewException("btreedb.Error"/    if (install_extensions()) { PyErr_SetString(PyExc_RuntimeError, "SQLite extensions"); return -1; }\n&/' "$dir/btreedb.c"
             [[ $(grep -c -e '^#include "wal_vfs.h"' -e 'install_extensions()' "$dir/btreedb.c") == 2 ]] ;;
         # replies that a batch gives later, a denser connection object, and HTTP answered by the ring (needs kernel4)
-        later | layout | native) patched goroutines GOROUTINES https://github.com/h0rv/python-goroutines.git "$word.goroutines" ;;
+        later | layout | native | closing) patched goroutines GOROUTINES https://github.com/h0rv/python-goroutines.git "$word.goroutines" ;;
         train2) cp "$here/pgo_like.py" "$dir/pgo_train.py" ;;
         sym) env+=(CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_RELEASE_DEBUG=1) ;;
         *) patched tonio TONIO https://github.com/h0rv/tonio.git "$word" ;;
@@ -43,3 +57,10 @@ chown -R deploy:deploy "$dir" /srv/src; git config --system --add safe.directory
 bash "$dir/install.sh" >/tmp/install.log 2>&1 || { tail -30 /tmp/install.log; exit 1; }
 sudo -u deploy -H env "${env[@]}" bash "$dir/build.sh" >/tmp/build.log 2>&1 || { tail -40 /tmp/build.log; exit 1; }
 tail -1 /tmp/build.log
+if [[ +$name+ == *+own+* ]]; then
+    bolt=; if [[ +$name+ == *+bolt+* ]]; then bolt=bolt; fi
+    install -d -o deploy "$dir/.build/lab"
+    install -o deploy -m 644 "$here"/{cpython.sh,pgo_python.py,arm.py,python_words.py,../schema.sql} "$dir/.build/lab/"
+    sudo -u deploy -H bash "$dir/.build/lab/cpython.sh" "$dir" $bolt >/tmp/cpython.log 2>&1 || { tail -60 /tmp/cpython.log; exit 1; }
+    tail -1 /tmp/cpython.log
+fi

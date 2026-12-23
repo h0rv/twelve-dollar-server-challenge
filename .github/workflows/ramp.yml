@@ -2,7 +2,7 @@ name: ramp check
 on:
   push:
     branches: [bench/ramp]
-    paths-ignore: ["rampcheck/probe/**", "rampcheck/library/**", "rampcheck/native/**", ".github/workflows/**"]
+    paths-ignore: ["rampcheck/probe/**", "rampcheck/library/**", ".github/workflows/**"]
 permissions:
   contents: read
 
@@ -38,7 +38,7 @@ jobs:
     needs: data
     name: build (${{ matrix.build.name }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:

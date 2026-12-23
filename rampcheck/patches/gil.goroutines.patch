@@ -1,0 +1,16 @@
+diff --git i/src/goroutines/_runtime.py w/src/goroutines/_runtime.py
+index b20dd6b..7de6922 100644
+--- i/src/goroutines/_runtime.py
++++ w/src/goroutines/_runtime.py
+@@ -21,9 +21,9 @@ def run[T](
+     context: bool = False,
+ ) -> T:
+     """Start TonIO. threads=0 polls and runs coroutines on the calling thread."""
+-    if sys._is_gil_enabled() is not False:
++    if threads != 0 and sys._is_gil_enabled() is not False:
+         raise RuntimeError(
+-            "goroutines requires free-threaded Python with the GIL disabled"
++            "goroutines requires free-threaded Python with the GIL disabled, unless threads=0"
+         )
+     if get_ident() != main_thread().ident:
+         raise RuntimeError("call go.run on the main thread to reserve it for polling")
