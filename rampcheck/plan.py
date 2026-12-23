@@ -29,24 +29,25 @@ def churn(name, order, hold, fresh):
 AGED = f"{BEST}+aged"
 
 
-def cost(name, *arms):
+def cost(name, *arms, base=None):
     #: the CPU time per request of each arm against the first one, twice on one machine
-    return {"kind": "cost", "name": f"cost {name}", "order": ",".join([AGED, *arms, *arms[::-1], AGED])}
+    return {"kind": "cost", "name": f"cost {name}", "order": ",".join([base or AGED, *arms, *arms[::-1], base or AGED])}
 
 
 def built(words):
     return AGED.replace("lab:", f"lab+{words}:")
 
 
-def machines(count, name, *arms):
+def machines(count, name, *arms, base=None):
     #: every other machine runs the arms in the opposite order
-    return [cost(f"{name} {n + 1}", *(arms if n % 2 == 0 else arms[::-1])) for n in range(count)]
+    return [cost(f"{name} {n + 1}", *(arms if n % 2 == 0 else arms[::-1]), base=base) for n in range(count)]
 
 
-LATER = built("later")
+KERNEL = built("kernel")
 jobs = [
-    *machines(3, "python", f"{AGED}+python", f"{LATER}+python+later"),
-    *machines(2, "layout", LATER, built("later+layout")),
+    *machines(2, "flush", f"{KERNEL}+flush32", f"{KERNEL}+flush8", base=KERNEL),
+    *machines(2, "cache", f"{KERNEL}+buf1k", f"{KERNEL}+prefetch", base=KERNEL),
+    *machines(2, "both", f"{KERNEL}+buf512", f"{KERNEL}+flush32+buf1k+prefetch", base=KERNEL),
 ]
 builds = sorted({"base"} | {arm.split(":")[0] for job in jobs for arm in job["order"].split(",")})
 print("builds=" + json.dumps(builds))

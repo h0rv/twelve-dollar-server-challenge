@@ -1,0 +1,218 @@
+diff --git c/src/uring/api.rs w/src/uring/api.rs
+index 5b1916c..7c844d9 100644
+--- c/src/uring/api.rs
++++ w/src/uring/api.rs
+@@ -232,6 +232,7 @@ impl Uring {
+         })?;
+         let slots = max_connections + headroom;
+         let lab = Lab::read();
++        let (buffers, buffer_size) = lab.bufs.unwrap_or((buffers, buffer_size));
+         let (table, nrings) = if direct {
+             if !defer_taskrun {
+                 return Err(PyValueError::new_err(
+@@ -464,6 +465,7 @@ fn collect_stats(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+         d.set_item("rejected", s.rejected)?;
+         d.set_item("closed", s.closed)?;
+         d.set_item("enobufs", s.enobufs)?;
++        d.set_item("flushes", s.flushes)?;
+         d.set_item("send_short", s.send_short)?;
+         d.set_item("overflow_turns", s.overflow_turns)?;
+         d.set_item("cq_overflow", overflow)?;
+diff --git c/src/uring/driver.rs w/src/uring/driver.rs
+index 717e3c8..c555116 100644
+--- c/src/uring/driver.rs
++++ w/src/uring/driver.rs
+@@ -1,7 +1,7 @@
+ //! The wait step of a loop turn and the completion handlers. Handlers take short borrows of
+ //! the ring state and never hold one across a call into Python.
+ use super::*;
+-use raw::enter_raw;
++use raw::{enter_raw, submit_raw};
+ 
+ /// Run `f` on the ring state. Only the driver calls this, and never from inside another
+ /// `inner` call, so the borrow cannot fail.
+@@ -166,15 +166,27 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
+             drain(py, k, budget);
+         }
+     }
+-    let cap = inner(|r| r.cfg.lab.cap());
++    let (cap, least) = inner(|r| (r.cfg.lab.cap(), r.cfg.lab.flush));
+     if cap > 0 {
++        let mut flushed = false;
+         for n in 0..cap {
+             let Some((cqe, ring, data, later)) = inner(|r| r.take_ready(n)) else { break };
+             for (cqe, data) in std::iter::once((cqe, data)).chain(later) {
+                 recv_done(py, cqe, cqe.user_data as u32, (cqe.user_data >> 32) as u32 & 0xFF_FFFF, ring, data);
+             }
++            if least > 0 && (n as u32 + 1) % least == 0 {
++                for k in 0..inner(|r| r.rings.len()) {
++                    flushed |= flush(k, 1);
++                }
++            }
+         }
+         inner(|r| r.rings.iter_mut().for_each(|ring| ring.bufs.publish()));
++        //: completions left on a ring would keep the next pass from waiting for a full batch
++        if flushed {
++            for k in 0..inner(|r| r.rings.len()) {
++                drain(py, k, budget);
++            }
++        }
+     }
+     inner(|r| {
+         //: waiting requests hold buffers, so more receives would only fail again
+@@ -236,10 +248,28 @@ fn enter_others() -> bool {
+     any
+ }
+ 
++/// Submit a ring's entries now if it has at least `least`, zero for never. Their completions wait for a drain.
++fn flush(ring: usize, least: u32) -> bool {
++    let todo = inner(|r| {
++        if least == 0 || r.rings[ring].raw.pending() < least {
++            return None;
++        }
++        r.refill_from_backlog(ring);
++        r.stats.flushes += 1;
++        let raw = &r.rings[ring].raw;
++        raw.publish();
++        Some((raw.fd, raw.pending()))
++    });
++    let Some((fd, n)) = todo else { return false };
++    //: entries the kernel refuses stay queued for the enter that ends the pass
++    let _ = submit_raw(fd, n);
++    true
++}
++
+ /// Take up to `budget` completions of one ring and run their handlers.
+ fn drain(py: Python<'_>, ring: usize, budget: usize) {
+     let mut handled = 0usize;
+-    let hold = inner(|r| r.cfg.lab.cap() > 0);
++    let (hold, least, prefetch) = inner(|r| (r.cfg.lab.cap() > 0, r.cfg.lab.flush, r.cfg.lab.prefetch));
+     let mut batch = [Cqe {
+         user_data: 0,
+         res: 0,
+@@ -266,11 +296,17 @@ fn drain(py: Python<'_>, ring: usize, budget: usize) {
+             break;
+         }
+         handled += n;
+-        for cqe in &batch[..n] {
++        for (i, cqe) in batch[..n].iter().enumerate() {
++            if prefetch {
++                inner(|r| r.prefetch(&batch[..n], i));
++            }
+             if hold && cqe.user_data >> 56 == T_RECV && inner(|r| r.keep(py, *cqe, ring)) {
+                 continue;
+             }
+             dispatch(py, *cqe, ring);
++            if !hold {
++                flush(ring, least);
++            }
+         }
+         inner(|r| r.rings[ring].bufs.publish());
+     }
+diff --git c/src/uring/mod.rs w/src/uring/mod.rs
+index 63dae01..8fc489d 100644
+--- c/src/uring/mod.rs
++++ w/src/uring/mod.rs
+@@ -79,6 +79,20 @@ fn tag(op: u64, gn: u32, slot: u32) -> u64 {
+     op << 56 | (gn as u64 & 0xFF_FFFF) << 32 | slot as u64
+ }
+ 
++/// Ask the processor to load `len` bytes into its cache. Does nothing on other processors than x86-64.
++#[inline]
++#[allow(unused_variables)]
++fn load_early(p: *const u8, len: usize) {
++    #[cfg(target_arch = "x86_64")]
++    {
++        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
++        for at in (0..len).step_by(64) {
++            // SAFETY: a prefetch reads nothing the program can see and never faults.
++            unsafe { _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(at).cast::<i8>()) };
++        }
++    }
++}
++
+ /// Switches for one experiment, read from TONIO_LAB as words with commas between them.
+ #[derive(Clone, Copy, Default)]
+ struct Lab {
+@@ -96,6 +110,12 @@ struct Lab {
+     age: Option<Duration>,
+     //: renew old receives after this many closes, zero for never
+     renew: u32,
++    //: receive buffers per ring and the bytes in each, instead of the caller's
++    bufs: Option<(u32, u32)>,
++    //: submit a ring's entries during the pass once it has this many, zero for only at its end
++    flush: u32,
++    //: load the connection records of the next completions into the cache early
++    prefetch: bool,
+ }
+ 
+ impl Lab {
+@@ -113,6 +133,11 @@ impl Lab {
+                 "aged" => (lab.newest, lab.age) = (128, Some(Duration::from_secs(8))),
+                 "aged256" => (lab.newest, lab.age) = (256, Some(Duration::from_secs(8))),
+                 "oldest" => lab.oldest = 128,
++                "buf1k" => lab.bufs = Some((1024, 1024)),
++                "buf512" => lab.bufs = Some((2048, 512)),
++                "flush32" => lab.flush = 32,
++                "flush8" => lab.flush = 8,
++                "prefetch" => lab.prefetch = true,
+                 _ => {}
+             }
+         }
+@@ -169,6 +194,7 @@ struct Stats {
+     blocking_enters: u64,
+     other_enters: u64,
+     skipped_enters: u64,
++    flushes: u64,
+     sqes: u64,
+     cqes: u64,
+     cq_accept: u64,
+@@ -508,6 +534,28 @@ impl Inner {
+             .is_some_and(|c| c.used && c.gn & 0xFF_FFFF == gn & 0xFF_FFFF)
+     }
+ 
++    /// The connection record of a receive or send completion.
++    fn conn_of(&self, cqe: &Cqe) -> Option<&Conn> {
++        matches!(cqe.user_data >> 56, T_RECV | T_SEND)
++            .then(|| self.conns.get(cqe.user_data as u32 as usize))
++            .flatten()
++    }
++
++    /// Before completion `i` of a batch is handled, load what the ones after it will touch.
++    fn prefetch(&self, batch: &[Cqe], i: usize) {
++        if let Some(c) = batch.get(i + 8).and_then(|cqe| self.conn_of(cqe)) {
++            load_early(std::ptr::from_ref(c).cast::<u8>(), size_of::<Conn>());
++        }
++        if let Some(c) = batch.get(i + 4).and_then(|cqe| self.conn_of(cqe)) {
++            if let Some(f) = &c.data_fn {
++                load_early(f.as_ptr().cast::<u8>(), 64);
++            }
++            if let Some(b) = c.q.front() {
++                load_early(b.as_ptr().cast::<u8>(), 64);
++            }
++        }
++    }
++
+     fn arm_mio(&mut self) {
+         self.mio_armed = true;
+         self.sqe(Sqe {
+diff --git c/src/uring/raw.rs w/src/uring/raw.rs
+index 341d74e..109abe9 100644
+--- c/src/uring/raw.rs
++++ w/src/uring/raw.rs
+@@ -423,6 +423,15 @@ pub(super) fn enter_raw(fd: RawFd, to_submit: u32, min_complete: u32, timeout_ns
+     Ok(())
+ }
+ 
++/// Submit without waiting and without running deferred completion work.
++pub(super) fn submit_raw(fd: RawFd, to_submit: u32) -> io::Result<()> {
++    // SAFETY: no argument block is passed, and the published entries stay valid until they complete.
++    let rc = unsafe {
++        libc::syscall(libc::SYS_io_uring_enter, fd, to_submit, 0u32, 0u32, ptr::null::<libc::c_void>(), 0usize)
++    };
++    if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
++}
++
+ impl Drop for Raw {
+     fn drop(&mut self) {
+         // SAFETY: closing the ring descriptor cancels what remains. The mappings drop after.
