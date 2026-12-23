@@ -189,7 +189,7 @@ func (w *workload) progress(stop <-chan struct{}, done chan<- struct{}) {
 					fmt.Sscanf(string(line), "SReclaimable: %d", &reclaimable)
 				}
 			}
-			fmt.Printf("tick s=%.1f users=%d open=%d rps=%.1f errors=%d p95=%.2f p99=%.2f client=%d free=%d lag_p99_us=%d lag_max_us=%d\n", now.Sub(w.begin).Seconds(), w.active.Load(), w.open.Load(), float64(window.latency.count)/now.Sub(last).Seconds(), window.failures, float64(window.latency.percentile(95))/1000, float64(window.latency.percentile(99))/1000, used>>20, (available-reclaimable)>>10, window.lag.percentile(99), window.lag.max)
+			fmt.Printf("tick s=%.1f users=%d open=%d rps=%.1f errors=%d p95=%.2f p99=%.2f client=%d free=%d lag_p99_us=%d lag_max_us=%d at=%d\n", now.Sub(w.begin).Seconds(), w.active.Load(), w.open.Load(), float64(window.latency.count)/now.Sub(last).Seconds(), window.failures, float64(window.latency.percentile(95))/1000, float64(window.latency.percentile(99))/1000, used>>20, (available-reclaimable)>>10, window.lag.percentile(99), window.lag.max, now.Unix())
 			if breakOver > 0 {
 				if now.After(w.begin) {
 					fmt.Printf("BREAK users=none ramp=%d\n", w.active.Load())

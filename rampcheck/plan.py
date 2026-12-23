@@ -5,22 +5,21 @@ import json
 #: with the CPU this busy at 240,000 users, v5 fails near 240,000 on most machines, as it did on the box
 AS_ON_THE_BOX = 92
 NET = "quickack+multi+l2+pollfirst+noevent+rings"
-SQL = "vfs+pcache"
+#: name: (memory cap, machines, arms). Without a cap a climb ends when the CPU runs out, and the log shows the memory on the way.
 GROUPS = {
-    "steps": ["lab:v5", "lab:gc", "lab:gc+wait", f"lab:gc+wait+{NET}"],
-    "order": ["lab:v5", f"lab:gc+wait+{NET}", f"lab:gc+wait+{NET}+newest", f"lab:gc+wait+{NET}+oldest"],
-    "whole": ["lab:v5", f"lab:gc+{NET}", f"lab:gc+wait+{NET}+thp", f"lab+train2:gc+wait+{NET}+{SQL}+thp+newest"],
+    "cpu": ("infinity", 8, ["lab:v5", "lab:gc+wait", f"lab:gc+wait+{NET}", f"lab:gc+wait+{NET}+thp"]),
+    "buffers": ("infinity", 4, ["lab:v5", f"lab:gc+wait+{NET}", f"lab:gc+wait+{NET}+rcvbuf", f"lab:gc+wait+{NET}+newest"]),
+    "capped": ("1750M", 4, ["lab:v5", f"lab:gc+wait+{NET}"]),
 }
-MACHINES = 4
 
 jobs = [
     {
         "name": f"climb {name} {n}",
         "order": ",".join(arms + arms[::-1] + arms),
-        "users": 240000, "hold": 60, "target": AS_ON_THE_BOX, "profile": 0, "climb": 340000,
+        "users": 240000, "hold": 60, "target": AS_ON_THE_BOX, "profile": 0, "climb": 340000, "cap": cap,
     }
-    for name, arms in GROUPS.items()
-    for n in range(1, MACHINES + 1)
+    for name, (cap, machines, arms) in GROUPS.items()
+    for n in range(1, machines + 1)
 ]
 builds = sorted({"base"} | {arm.split(":")[0] for job in jobs for arm in job["order"].split(",")})
 print("builds=" + json.dumps(builds))

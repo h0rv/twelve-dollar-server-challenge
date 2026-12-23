@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run arms one after another on one CPU through the official load shape: a 60 s ramp and a hold, both counted.
-# sudo bash rampcheck/run.sh ORDER USERS HOLD_S TARGET DISK_MB PROFILE [CLIMB]. ORDER is a comma separated list of arms
+# sudo bash rampcheck/run.sh ORDER USERS HOLD_S TARGET DISK_MB PROFILE [CLIMB [MEMORY_CAP]]. ORDER is a comma separated list of arms
 # BUILD:CHANGES, where build.sh made BUILD and arm.py lists CHANGES. An arm can end
 # in @N to run with N users. A first round measures how busy the CPU is without help. The later rounds take enough of the CPU away
 # to make it TARGET percent busy in the hold. DISK_MB limits the disk in MB/s, and 0 means no limit.
@@ -8,7 +8,7 @@
 set -Eeuo pipefail
 trap 'echo "Failed at line $LINENO, status $?"' ERR
 trap 'kill $(jobs -p) 2>/dev/null || :' EXIT
-order=$1 users=$2 hold=$3 target=$4 disk=$5 profile=$6 climb=${7:-0} burn=0
+order=$1 users=$2 hold=$3 target=$4 disk=$5 profile=$6 climb=${7:-0} cap=${8:-1750M} burn=0
 here=$(cd "$(dirname "$0")" && pwd)
 echo "SETTINGS order=$order users=$users hold=$hold target=$target disk=$disk kernel=$(uname -r) io_uring_disabled=$(cat /proc/sys/kernel/io_uring_disabled) cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1) threads_per_core=$(lscpu | sed -n 's/^Thread(s) per core: *//p')"
 systemctl stop apt-daily.timer apt-daily-upgrade.timer unattended-upgrades docker containerd 2>/dev/null || :
@@ -39,13 +39,14 @@ for item in base:v5 ${order//,/ }; do
     python3 "$here/arm.py" "$changes" "$entry/server.py" "$place/server.py"
     rm -f "$db"{,-wal,-shm}; cp /srv/data/feed.db "$db"; chown -R deploy:deploy /srv/run /srv/arms; sync
     systemd-run --quiet --unit="$unit" --uid=deploy --gid=deploy --property=Type=exec --property=LimitNOFILE=65535 \
-        "${limits[@]}" --property=MemoryMax=1750M --property=MemorySwapMax=0 --property=NetworkNamespacePath=/run/netns/server \
+        "${limits[@]}" --property=MemoryMax="$cap" --property=MemorySwapMax=0 --property=NetworkNamespacePath=/run/netns/server \
         --property="StandardOutput=truncate:/tmp/server-$round" --property=StandardError=inherit taskset -c 0 \
         env HOME=/home/deploy JWT_SECRET=twelve-dollar-challenge HOST=0.0.0.0 PORT=3000 SQLITE_PATH="$db" OPEN_LIMIT="${climb_limit:-300000}" \
         PYTHONPATH="$entry" "${extra[@]}" "$entry/.venv/bin/python" -X gil=0 "$place/server.py"
     for _ in {1..120}; do ip netns exec users curl -sf --max-time 1 http://10.9.200.1:3000/health >/dev/null && break; sleep 0.5; done
     if (( burn )); then systemd-run --quiet --unit="burn-$round" python3 "$here/burn.py" "$burn"; fi
     python3 "$here/busy.py" >"/tmp/busy-$round" & busy=$!
+    python3 "$here/memory.py" "/sys/fs/cgroup/system.slice/$unit.service/memory.stat" >"/tmp/memory-$round" & memory=$!
     if (( profile && round > 1 )); then
         for at in 48 85; do
             (sleep "$at"; taskset -c 1 perf record -q -g -C 0 -F 1999 -e cpu-clock -o "/tmp/perf-$round-$at" -- sleep 10 >/dev/null 2>&1) &
@@ -61,8 +62,10 @@ for item in base:v5 ${order//,/ }; do
         export TARGET=10.9.200.1:3000 SOURCE=10.9.0 GOMEMLIMIT=5000MiB
         exec taskset -c 1-3 /srv/data/load "$@"' _ "${shape[@]}" -seed="$((100 + round))" \
         >"/tmp/users-$round" 2>&1 || echo "round $round: the load client stopped early"
-    kill "$busy" || :
+    kill "$busy" "$memory" 2>/dev/null || :
+    sed "s/^/MEMORY round=$round arm=$item /" "/tmp/memory-$round"
     pid=$(systemctl show -p MainPID --value "$unit")
+    sed -n "s/^tick s=\([^ ]*\) users=\([^ ]*\) open=[^ ]* rps=\([^ ]*\) errors=\([^ ]*\) p95=\([^ ]*\) p99=\([^ ]*\).* at=\([0-9]*\).*/TICK $round $item s=\1 users=\2 rps=\3 errors=\4 p95=\5 p99=\6 at=\7/p" "/tmp/users-$round"
     if (( pid == 0 )); then
         echo "DEAD round=$round arm=$item $(systemctl show -p Result -p ExecMainStatus "$unit" | tr '\n' ' ') $(dmesg | grep -iE 'out of memory|oom-kill' | tail -1 | cut -c1-200)"
         tail -5 "/tmp/server-$round"; if (( burn )); then systemctl stop "burn-$round" || :; fi; systemctl reset-failed "$unit" || :; sleep 5
@@ -79,7 +82,6 @@ for item in base:v5 ${order//,/ }; do
     echo "BUSY round=$round arm=$item per 2 s: $(sed 's/busy=\([0-9]*\).*/\1/' "/tmp/busy-$round" | tr '\n' ' ')"
     echo "DISK round=$round arm=$arm $(tr '\n' ' ' <"/sys/fs/cgroup/system.slice/$unit.service/io.stat") $(grep '^full' "/sys/fs/cgroup/system.slice/$unit.service/io.pressure")"
     echo "STEAL round=$round arm=$arm highest: $(sed 's/.*steal=//' "/tmp/busy-$round" | sort -n | tail -1)"
-    sed -n "s/^tick s=\([^ ]*\) users=\([^ ]*\) open=[^ ]* rps=\([^ ]*\) errors=\([^ ]*\) p95=\([^ ]*\) p99=\([^ ]*\).*/TICK $round $arm s=\1 users=\2 rps=\3 errors=\4 p95=\5 p99=\6/p" "/tmp/users-$round"
     grep -E 'Traceback|tonio: .*failed' "/tmp/server-$round" || :
     if (( burn )); then systemctl stop "burn-$round" || :; fi
     systemctl stop "$unit" || :
