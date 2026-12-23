@@ -1,0 +1,405 @@
+diff --git c/src/uring/api.rs i/src/uring/api.rs
+index d052528..ddf85ed 100644
+--- c/src/uring/api.rs
++++ i/src/uring/api.rs
+@@ -240,6 +240,7 @@ impl Uring {
+             PyRuntimeError::new_err("the io_uring transport needs the running current-thread runtime; call it from a coroutine")
+         })?;
+         let slots = max_connections + headroom;
++        let lab = Lab::read();
+         let (table, nrings) = if direct {
+             if !defer_taskrun {
+                 return Err(PyValueError::new_err(
+@@ -279,6 +280,7 @@ impl Uring {
+             buffers,
+             buffer_size,
+             table,
++            quiet: lab.noevent && wait_max.is_some(),
+         };
+         //: with open_rings all of them, otherwise more rings are opened when connections need them
+         let first = if open_rings { nrings as usize } else { 1 };
+@@ -286,6 +288,7 @@ impl Uring {
+             .map(|k| RingState::open(&ring, direct, k).map_err(io_err))
+             .collect::<PyResult<Vec<_>>>()?;
+         let cfg = Config {
++            lab,
+             multishot,
+             max_connections,
+             accept_depth,
+@@ -321,6 +324,7 @@ impl Uring {
+             accept_probing: false,
+             ring_retry_at: None,
+             starved: Vec::new(),
++            ready: VecDeque::new(),
+             notes: Vec::new(),
+             graveyard: Vec::new(),
+             acceptors: Vec::new(),
+@@ -349,6 +353,7 @@ impl Uring {
+                 closed: false,
+                 inflight: 0,
+                 per_ring: Vec::new(),
++                multi: false,
+                 cancel_sent: false,
+             });
+         }
+@@ -408,6 +413,7 @@ impl Uring {
+                     closed: false,
+                     inflight: 0,
+                     per_ring: vec![0; r.rings.len()],
++                    multi: false,
+                     cancel_sent: false,
+                 });
+             }
+diff --git c/src/uring/driver.rs i/src/uring/driver.rs
+index 94f1a19..e18db2f 100644
+--- c/src/uring/driver.rs
++++ i/src/uring/driver.rs
+@@ -57,7 +57,7 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
+             r.arm_mio();
+         }
+         for k in 1..r.rings.len() {
+-            if !r.rings[k].wake_armed {
++            if !r.rings[k].wake_armed && r.rings[k].efd >= 0 {
+                 r.arm_wake(k);
+             }
+         }
+@@ -93,6 +93,7 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
+             || r.mio_pending
+             || others
+             || !r.starved.is_empty()
++            || !r.ready.is_empty()
+             || overflowed;
+         let limit = match (timeout, r.timeout()) {
+             (Some(a), Some(b)) => Some(a.min(b)),
+@@ -165,7 +166,22 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
+             drain(py, k, budget);
+         }
+     }
++    let cap = inner(|r| r.cfg.lab.cap());
++    if cap > 0 {
++        for n in 0..cap {
++            let Some((cqe, ring, later)) = inner(|r| r.take_ready(n)) else { break };
++            dispatch(py, cqe, ring);
++            for cqe in later {
++                dispatch(py, cqe, ring);
++            }
++        }
++        inner(|r| r.rings.iter_mut().for_each(|ring| ring.bufs.publish()));
++    }
+     inner(|r| {
++        //: waiting requests hold buffers, so more receives would only fail again
++        if r.ready.len() > 1024 {
++            return;
++        }
+         let half = r.rings[0].bufs.count() as usize / 2;
+         //: bounded so that a burst cannot dry the buffers again
+         let take = r.starved.len().min(half);
+@@ -222,6 +238,7 @@ fn enter_others() -> bool {
+ /// Take up to `budget` completions of one ring and run their handlers.
+ fn drain(py: Python<'_>, ring: usize, budget: usize) {
+     let mut handled = 0usize;
++    let hold = inner(|r| r.cfg.lab.cap() > 0);
+     let mut batch = [Cqe {
+         user_data: 0,
+         res: 0,
+@@ -249,6 +266,9 @@ fn drain(py: Python<'_>, ring: usize, budget: usize) {
+         }
+         handled += n;
+         for cqe in &batch[..n] {
++            if hold && cqe.user_data >> 56 == T_RECV && inner(|r| r.keep(*cqe, ring)) {
++                continue;
++            }
+             dispatch(py, *cqe, ring);
+         }
+         inner(|r| r.rings[ring].bufs.publish());
+@@ -529,6 +549,7 @@ fn accept_done(py: Python<'_>, cqe: Cqe, li: u32, ring: usize) {
+             l.inflight -= 1;
+             l.per_ring[ring] = l.per_ring[ring].saturating_sub(1);
+             l.cancel_sent = false;
++            l.multi = false;
+             if r.cfg.direct {
+                 r.rings[ring].accepts = r.rings[ring].accepts.saturating_sub(1);
+             }
+@@ -562,7 +583,9 @@ fn accept_done(py: Python<'_>, cqe: Cqe, li: u32, ring: usize) {
+                 }
+             }
+         }
+-        if !more {
++        if more {
++            r.move_accept(li, ring);
++        } else {
+             r.sync_accepts();
+         }
+         accepted
+diff --git c/src/uring/mod.rs i/src/uring/mod.rs
+index cbcc5a5..5b43659 100644
+--- c/src/uring/mod.rs
++++ i/src/uring/mod.rs
+@@ -51,7 +51,7 @@ use pyo3::{
+ };
+ use raw::{
+     ACCEPT_MULTISHOT, BufRing, CQE_F_BUFFER, CQE_F_MORE, Cqe, OP_ACCEPT, OP_ASYNC_CANCEL, OP_CLOSE, OP_POLL_ADD, OP_RECV,
+-    OP_SEND, OP_SHUTDOWN, Options, POLL_ADD_MULTI, RECV_MULTISHOT, Raw, SQE_BUFFER_SELECT, SQE_FIXED_FILE, SQE_IO_HARDLINK,
++    OP_SEND, OP_SHUTDOWN, Options, POLL_ADD_MULTI, RECV_MULTISHOT, RECV_POLL_FIRST, Raw, SQE_BUFFER_SELECT, SQE_FIXED_FILE, SQE_IO_HARDLINK,
+     SQE_IO_LINK, Sqe,
+ };
+ 
+@@ -74,8 +74,46 @@ fn tag(op: u64, gn: u32, slot: u32) -> u64 {
+     op << 56 | (gn as u64 & 0xFF_FFFF) << 32 | slot as u64
+ }
+ 
++/// Switches for one experiment, read from TONIO_LAB as words with commas between them.
++#[derive(Clone, Copy, Default)]
++struct Lab {
++    //: one multishot accept per listener
++    multi: bool,
++    //: rings after the first have no eventfd, because wait_max already bounds the wait
++    noevent: bool,
++    //: the first receive of a connection waits for data without trying first
++    pollfirst: bool,
++    //: received requests wait in a list, and each pass answers this many, newest first
++    newest: usize,
++    //: the same with the oldest first
++    oldest: usize,
++}
++
++impl Lab {
++    fn read() -> Self {
++        let mut lab = Self::default();
++        for word in std::env::var("TONIO_LAB").unwrap_or_default().split(',') {
++            match word {
++                "multi" => lab.multi = true,
++                "noevent" => lab.noevent = true,
++                "pollfirst" => lab.pollfirst = true,
++                "newest" => lab.newest = 128,
++                "newest512" => lab.newest = 512,
++                "oldest" => lab.oldest = 128,
++                _ => {}
++            }
++        }
++        lab
++    }
++
++    fn cap(&self) -> usize {
++        self.newest.max(self.oldest)
++    }
++}
++
+ #[derive(Clone)]
+ struct Config {
++    lab: Lab,
+     multishot: bool,
+     max_connections: u32,
+     accept_depth: u32,
+@@ -109,6 +147,7 @@ struct RingOptions {
+     buffer_size: u32,
+     //: entries of the fixed-file table, zero without direct descriptors
+     table: u32,
++    quiet: bool,
+ }
+ 
+ #[derive(Default, Clone)]
+@@ -164,6 +203,8 @@ struct Listener {
+     inflight: u32,
+     //: accept entries in flight on each ring (direct mode only ever uses more than ring 0)
+     per_ring: Vec<u32>,
++    //: the accept in flight is a multishot one
++    multi: bool,
+     cancel_sent: bool,
+ }
+ 
+@@ -177,6 +218,11 @@ struct Conn {
+     //: kernel entries that have not completed yet
+     inflight: u16,
+     recv_armed: bool,
++    //: a receive has been submitted before
++    seen: bool,
++    //: a completed receive waits in `Inner::ready`, and later ones of this connection wait here, in order
++    queued: bool,
++    later: Vec<Cqe>,
+     cancel_sent: bool,
+     paused: bool,
+     eof: bool,
+@@ -274,7 +320,7 @@ impl RingState {
+             ring.raw
+                 .register_files_sparse(o.table)
+                 .map_err(|e| io::Error::new(e.kind(), format!("registering a fixed-file table of {} entries: {e}", o.table)))?;
+-            if k > 0 {
++            if k > 0 && !o.quiet {
+                 // SAFETY: plain eventfd creation, checked below. The ring owns it from here and closes it on drop.
+                 ring.efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+                 if ring.efd < 0 {
+@@ -291,6 +337,11 @@ impl RingState {
+         let keep = if margin { (self.table / 8).min(1024) } else { 0 };
+         self.table.saturating_sub(self.used + self.accepts + keep)
+     }
++
++    /// A multishot accept can take a whole listen queue in one go, so each one in flight needs that many free slots.
++    fn takes_multi(&self, more: u32) -> bool {
++        self.used + (self.accepts + more) * 4096 + 1024 < self.table
++    }
+ }
+ 
+ impl Drop for RingState {
+@@ -317,6 +368,7 @@ struct Inner {
+     accept_probing: bool,
+     ring_retry_at: Option<Instant>,
+     starved: Vec<(u32, u32)>,
++    ready: VecDeque<(Cqe, usize)>,
+     notes: Vec<(u32, u32, Note)>,
+     graveyard: Vec<Py<PyAny>>,
+     acceptors: Vec<Acceptor>,
+@@ -456,12 +508,14 @@ impl Inner {
+             return;
+         }
+         c.recv_armed = true;
++        let first = if self.cfg.lab.pollfirst && !c.seen { RECV_POLL_FIRST } else { 0 };
++        c.seen = true;
+         c.inflight += 1;
+         let ring = c.ring as usize;
+         let e = Sqe {
+             opcode: OP_RECV,
+             flags: SQE_BUFFER_SELECT | fixed,
+-            ioprio: if multishot && !c.stream { RECV_MULTISHOT } else { 0 },
++            ioprio: first | if multishot && !c.stream { RECV_MULTISHOT } else { 0 },
+             fd: c.fd,
+             len: if c.stream { c.want } else { 0 },
+             user_data: tag(T_RECV, c.gn, slot),
+@@ -724,6 +778,36 @@ impl Inner {
+                     }
+                     continue;
+                 }
++                if self.cfg.lab.multi {
++                    if self.listeners[i].multi {
++                        continue;
++                    }
++                    if self.listeners[i].inflight == 0 {
++                        let mut found = (0..self.rings.len()).find(|&k| self.rings[k].takes_multi(1));
++                        if found.is_none() && self.add_ring() {
++                            found = Some(self.rings.len() - 1);
++                        }
++                        if let Some(k) = found {
++                            let l = &mut self.listeners[i];
++                            l.multi = true;
++                            l.inflight = 1;
++                            l.per_ring[k] = 1;
++                            self.rings[k].accepts += 1;
++                            self.push_group(
++                                k,
++                                &[Sqe {
++                                    opcode: OP_ACCEPT,
++                                    ioprio: ACCEPT_MULTISHOT,
++                                    fd,
++                                    file_index: -1,
++                                    user_data: tag(T_ACCEPT, 0, i as u32),
++                                    ..Default::default()
++                                }],
++                            );
++                            continue;
++                        }
++                    }
++                }
+                 //: an accept that finds the table full has already taken the connection off the
+                 //  listen queue, and the kernel can only reset it. So an accept is armed on a
+                 //  ring only while the ring has more free slots than accepts in flight. The
+@@ -808,6 +892,51 @@ impl Inner {
+         }
+     }
+ 
++    /// End a multishot accept whose ring is nearly full. Its last completion arms the next one elsewhere.
++    fn move_accept(&mut self, li: u32, ring: usize) {
++        let l = &mut self.listeners[li as usize];
++        if !l.multi || l.cancel_sent || self.rings[ring].takes_multi(0) {
++            return;
++        }
++        l.cancel_sent = true;
++        self.push_group(
++            ring,
++            &[Sqe {
++                opcode: OP_ASYNC_CANCEL,
++                fd: -1,
++                addr: tag(T_ACCEPT, 0, li),
++                op_flags: 1,
++                user_data: tag(T_CANCEL, 0, u32::MAX),
++                ..Default::default()
++            }],
++        );
++    }
++
++    /// Keep a completed receive for later. False when its connection is gone and it can be handled now.
++    fn keep(&mut self, cqe: Cqe, ring: usize) -> bool {
++        let slot = cqe.user_data as u32;
++        if !self.conn_live(slot, (cqe.user_data >> 32) as u32 & 0xFF_FFFF) {
++            return false;
++        }
++        let c = &mut self.conns[slot as usize];
++        if c.queued {
++            c.later.push(cqe);
++        } else {
++            c.queued = true;
++            self.ready.push_back((cqe, ring));
++        }
++        true
++    }
++
++    /// The next receive to answer, with the later ones of the same connection. Every eighth is the oldest one, so none waits forever.
++    fn take_ready(&mut self, n: usize) -> Option<(Cqe, usize, Vec<Cqe>)> {
++        let front = self.cfg.lab.newest == 0 || n % 8 == 7;
++        let (cqe, ring) = if front { self.ready.pop_front()? } else { self.ready.pop_back()? };
++        let c = &mut self.conns[cqe.user_data as u32 as usize];
++        c.queued = false;
++        Some((cqe, ring, std::mem::take(&mut c.later)))
++    }
++
+     fn next_slot(&mut self) -> Option<u32> {
+         if self.free.is_empty() {
+             //: records are made as connections arrive, so a high limit costs nothing until it is used
+diff --git c/src/uring/raw.rs i/src/uring/raw.rs
+index bfbfe68..341d74e 100644
+--- c/src/uring/raw.rs
++++ i/src/uring/raw.rs
+@@ -26,6 +26,8 @@ pub(super) const SQE_BUFFER_SELECT: u8 = 1 << 5;
+ 
+ pub(super) const CQE_F_BUFFER: u32 = 1;
+ pub(super) const CQE_F_MORE: u32 = 1 << 1;
++//: IORING_RECVSEND_POLL_FIRST
++pub(super) const RECV_POLL_FIRST: u16 = 1 << 0;
+ 
+ const SETUP_CQSIZE: u32 = 1 << 3;
+ const SETUP_SUBMIT_ALL: u32 = 1 << 7;
+diff --git c/tonio/colored/net/uring.py i/tonio/colored/net/uring.py
+index 8998a38..fd74778 100644
+--- c/tonio/colored/net/uring.py
++++ i/tonio/colored/net/uring.py
+@@ -30,6 +30,7 @@ runtime thread. Writes queue as ring entries and leave together at the end of th
+ """
+ 
+ import errno
++import os
+ import socket
+ from contextlib import ExitStack
+ from collections.abc import Awaitable
+@@ -71,6 +72,7 @@ async def listen_sockets(port: int, *, host: str, listeners: int = 1) -> list[so
+         raise ValueError('listeners must be positive')
+     addresses = await t.spawn_blocking(socket.getaddrinfo, host, port, 0, socket.SOCK_STREAM, 0, socket.AI_PASSIVE)
+     socks: list[socket.socket] = []
++    lab = os.environ.get('TONIO_LAB', '').split(',')
+     with ExitStack() as cleanup:
+         for family, kind, proto, _, address in [a for a in dict.fromkeys(addresses) for _ in range(listeners)]:
+             try:
+@@ -89,7 +91,15 @@ async def listen_sockets(port: int, *, host: str, listeners: int = 1) -> list[so
+             sock.bind((address[0], port, *address[2:]))
+             # Accepted sockets inherit this on Linux. No call per connection.
+             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
++            if 'defer' in lab:
++                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_DEFER_ACCEPT, 1)
++            if 'rcvbuf' in lab:
++                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
++            if 'reno' in lab:
++                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_CONGESTION, b'reno')
+             sock.listen(4096)
++            if 'quickack' in lab:
++                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_QUICKACK, 0)
+             socks.append(sock)
+             if port == 0:
+                 port = sock.getsockname()[1]

@@ -1,0 +1,77 @@
+diff --git a/src/uring/api.rs b/src/uring/api.rs
+index c254bba..d052528 100644
+--- a/src/uring/api.rs
++++ b/src/uring/api.rs
+@@ -193,7 +193,7 @@ impl Uring {
+         entries = 4096, cq_entries = 65536, buffers = 4096, buffer_size = 1024, multishot = false,
+         defer_taskrun = true, max_connections = 60_000, accept_depth = 64, headroom = 2048, resume_gap = None,
+         high_water = 262_144, low_water = 65_536, cqe_budget = 4096, wait_min = 1, wait_max = None, idle_timeout = None,
+-        direct = false, table_size = None, lazy_rings = false
++        direct = false, table_size = None, lazy_rings = false, open_rings = false
+     ))]
+     fn new(
+         py: Python<'_>,
+@@ -216,6 +216,7 @@ impl Uring {
+         direct: bool,
+         table_size: Option<u32>,
+         lazy_rings: bool,
++        open_rings: bool,
+     ) -> PyResult<Self> {
+         if active() {
+             return Err(PyRuntimeError::new_err("this thread already has an io_uring transport"));
+@@ -279,8 +280,11 @@ impl Uring {
+             buffer_size,
+             table,
+         };
+-        //: more rings are opened when connections need them
+-        let rings = vec![RingState::open(&ring, direct, 0).map_err(io_err)?];
++        //: with open_rings all of them, otherwise more rings are opened when connections need them
++        let first = if open_rings { nrings as usize } else { 1 };
++        let rings = (0..first)
++            .map(|k| RingState::open(&ring, direct, k).map_err(io_err))
++            .collect::<PyResult<Vec<_>>>()?;
+         let cfg = Config {
+             multishot,
+             max_connections,
+diff --git a/tonio/_tonio.pyi b/tonio/_tonio.pyi
+index 39f76d9..f40d9d9 100644
+--- a/tonio/_tonio.pyi
++++ b/tonio/_tonio.pyi
+@@ -362,6 +362,7 @@ class Uring:
+         direct: bool = False,
+         table_size: int | None = None,
+         lazy_rings: bool = False,
++        open_rings: bool = False,
+     ): ...
+     def serve(self, sockets: Any, factory: Callable[[Transport], Any]) -> UringServer: ...
+     def listen(self, sockets: Any) -> UringAcceptor: ...
+diff --git a/tonio/colored/net/uring.py b/tonio/colored/net/uring.py
+index 6e07deb..8998a38 100644
+--- a/tonio/colored/net/uring.py
++++ b/tonio/colored/net/uring.py
+@@ -140,6 +140,7 @@ async def listen(
+     wait_min: int = 1,
+     wait_max: float | None = None,
+     lazy_rings: bool = False,
++    open_rings: bool = False,
+ ) -> list[UringListener]:
+     """Create this thread's ring and listen on it. One listener serves every address of the host.
+ 
+@@ -154,6 +155,9 @@ async def listen(
+     The loop checks for ready completions on every ring before it waits on the first ring.
+     A completion that arrives during the wait may still need the next pass.
+ 
++    With ``open_rings=True`` every ring ``max_connections`` needs is opened now, not while serving. That takes
++    memory for rings that may stay empty.
++
+     With ``direct=True`` accepted sockets are io_uring direct descriptors: they live in fixed-file tables
+     of the rings, not in the process descriptor table, so ``max_connections`` may exceed ``RLIMIT_NOFILE``.
+     The kernel refuses a table larger than the soft ``RLIMIT_NOFILE`` (io_sqe_files_register), so each ring
+@@ -173,6 +177,7 @@ async def listen(
+             wait_min=wait_min,
+             wait_max=wait_max,
+             lazy_rings=lazy_rings,
++            open_rings=open_rings,
+         )
+     except OSError as exc:
+         raise RuntimeError(f'io_uring is not available here: {exc}') from exc

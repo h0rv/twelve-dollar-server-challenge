@@ -14,8 +14,11 @@ CHANGES = {
     "ckpt": [("CHECKPOINT_WRITES = 8192\n", "CHECKPOINT_WRITES = 32768\n")],
     "lazy": [("            wait_max=WAIT_TIME,\n", "            wait_max=WAIT_TIME,\n            lazy_rings=True,\n")],
     "l2": [("            listeners=8,\n", "            listeners=2,\n")],
-    #: run.sh sets the environment for this one
-    "thp": [],
+    "l1": [("            listeners=8,\n", "            listeners=1,\n")],
+    "vfs": [('os.environ["SQLITE_PATH"], "unix-excl")', 'os.environ["SQLITE_PATH"], "wal-batch")')],
+    "rings": [("            wait_max=WAIT_TIME,\n", "            wait_max=WAIT_TIME,\n            open_rings=True,\n")],
+    #: the environment that run.sh sets turns these on, and the ones after thp need the lab build
+    **dict.fromkeys(["thp", "multi", "noevent", "pollfirst", "newest", "newest512", "oldest", "quickack", "defer", "rcvbuf", "reno", "pcache"], []),
     "b128": [("            wait_max=WAIT_TIME,\n", "            wait_max=WAIT_TIME,\n            cqe_budget=128,\n")],
 }
 

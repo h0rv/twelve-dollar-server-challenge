@@ -1,0 +1,56 @@
+diff --git a/src/goroutines/_http.py b/src/goroutines/_http.py
+index 66437b2..7359eec 100644
+--- a/src/goroutines/_http.py
++++ b/src/goroutines/_http.py
+@@ -278,6 +278,7 @@ async def _serve_ring(
+     wait_min: int,
+     wait_max: float | None,
+     lazy_rings: bool,
++    open_rings: bool,
+     cqe_budget: int,
+     resume_gap: int | None,
+ ) -> None:
+@@ -298,6 +299,7 @@ async def _serve_ring(
+             wait_min=wait_min,
+             wait_max=wait_max,
+             lazy_rings=lazy_rings,
++            open_rings=open_rings,
+             cqe_budget=cqe_budget,
+         )
+     except OSError as exc:
+@@ -337,6 +339,7 @@ async def serve_http(
+     wait_min: int = 1,
+     wait_max: float | None = None,
+     lazy_rings: bool = False,
++    open_rings: bool = False,
+     cqe_budget: int = 4096,
+     resume_gap: int | None = None,
+     headers: Sequence[str] = (),
+@@ -377,7 +380,8 @@ async def serve_http(
+     several completions, at most wait_max seconds. All three need backend="uring".
+ 
+     With lazy_rings=True the io_uring loop enters each extra ring at most once per pass
+-    and only when it has work. cqe_budget limits the number of completions taken from
++    and only when it has work. open_rings=True opens every ring that limit needs at startup
++    instead of while serving. cqe_budget limits the number of completions taken from
+     each ring per pass. Lower it to give timers a turn sooner during bursts.
+ 
+     After reaching limit, the ring resumes accepting when at least resume_gap slots
+@@ -402,8 +406,8 @@ async def serve_http(
+     parser = HeadParser([*headers, "transfer-encoding"], max_head=max_head, max_content_length=max_body)
+     config = _Config(handler, parser, refusal, drop, max_head + max_body)
+     if backend == "epoll":
+-        if multishot or wait_min != 1 or wait_max is not None or lazy_rings:
+-            raise ValueError("multishot, wait_min, wait_max and lazy_rings need backend='uring'")
++        if multishot or wait_min != 1 or wait_max is not None or lazy_rings or open_rings:
++            raise ValueError("multishot, wait_min, wait_max, lazy_rings and open_rings need backend='uring'")
+         if idle_timeout is not None or direct or table_size is not None or listeners != 1:
+             raise ValueError("idle_timeout, direct, table_size and listeners need backend='uring'")
+         await serve(host, port, lambda conn: _stream_loop(config, conn), limit=limit)
+@@ -416,5 +420,5 @@ async def serve_http(
+         raise ValueError("table_size needs direct=True")
+     await _serve_ring(
+         host, port, config, limit, idle_timeout, direct, table_size, listeners, multishot, wait_min, wait_max,
+-        lazy_rings, cqe_budget, resume_gap,
++        lazy_rings, open_rings, cqe_budget, resume_gap,
+     )

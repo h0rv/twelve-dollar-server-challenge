@@ -32,7 +32,7 @@ all_users=$users
 for item in base:v5 ${order//,/ }; do
     arm=${item%@*} users=$all_users; if [[ $item == *@* ]]; then users=${item#*@}; fi
     entry=/srv/entries/${arm%%:*} changes=${arm#*:} place=/srv/arms/${arm/:/-}
-    extra=(); if [[ $changes == *thp* ]]; then extra=(MIMALLOC_ALLOW_LARGE_OS_PAGES=1 GLIBC_TUNABLES=glibc.malloc.hugetlb=1); fi
+    extra=("TONIO_LAB=${changes//+/,}"); if [[ $changes == *thp* ]]; then extra+=(MIMALLOC_ALLOW_LARGE_OS_PAGES=1 GLIBC_TUNABLES=glibc.malloc.hugetlb=1); fi
     round=$((round + 1)); unit=server-$round; db=/srv/run/feed.db
     mkdir -p "$place" /srv/run
     python3 "$here/arm.py" "$changes" "$entry/server.py" "$place/server.py"

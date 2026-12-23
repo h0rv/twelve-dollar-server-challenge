@@ -4,15 +4,21 @@ import json
 
 #: with the CPU this busy at 240,000 users, v5 does what it did on the box: it holds 230,000 and fails 240,000
 AS_ON_THE_BOX = 92
-LADDER = "base:v5@230000,base:v5@240000,base:gc+wait@240000,base:gc+wait@250000,base:gc+wait@260000,base:gc+wait@270000"
-PAIRS = [("base:gc+wait", "base:gc+wait2"), ("base:gc", "base:gc+wait")]
+BASE = "lab:gc+wait"
+NET = "quickack+multi+l2+pollfirst+noevent+rings"
+SQL = "vfs+pcache"
+#: ideas that should lower the CPU per request, measured with the whole CPU
+CPU = ["quickack", "multi+l2", "multi+l1", "noevent", "pollfirst", "reno", "vfs", "pcache", NET, SQL, f"{NET}+{SQL}"]
+#: ideas about what happens under pressure, measured as busy as the box was
+PRESSURE = ["newest", "newest512", "oldest", "rings", "rcvbuf", NET, f"{NET}+{SQL}", f"{NET}+{SQL}+newest"]
 
-jobs = [{"name": f"ladder {n}", "order": LADDER, "users": 240000, "hold": 60, "target": AS_ON_THE_BOX, "profile": 0} for n in range(1, 6)]
-jobs += [
-    {"name": f"{b} against {a} {target}", "order": f"{a},{b},{b},{a}", "users": 240000, "hold": 60, "target": target, "profile": 0}
-    for a, b in PAIRS
-    for target in (0, AS_ON_THE_BOX)
-]
+
+def job(change: str, target: int) -> dict[str, str | int]:
+    arm = f"{BASE}+{change}"
+    return {"name": f"{change} {target}", "order": f"{BASE},{arm},{arm},{BASE}", "users": 240000, "hold": 60, "target": target, "profile": 0}
+
+
+jobs = [job(change, 0) for change in CPU] + [job(change, AS_ON_THE_BOX) for change in PRESSURE]
 builds = sorted({"base"} | {arm.split(":")[0] for job in jobs for arm in job["order"].split(",")})
 print("builds=" + json.dumps(builds))
 print("jobs=" + json.dumps(jobs))

@@ -23,6 +23,13 @@ for word in ${name//+/ }; do
         v3) env+=('RUSTFLAGS=--cfg pyo3_disable_reference_pool -C target-cpu=x86-64-v3'); sed -i 's/^flags=(-O3 /&-march=x86-64-v3 /' "$dir/build.sh"; grep -q 'march=x86-64-v3' "$dir/build.sh" ;;
         alloc) sed -i 's/maturin.build-args=--locked/maturin.build-args="--locked --features mimalloc"/' "$dir/build.sh"; grep -q 'features mimalloc' "$dir/build.sh" ;;
         train) cp /srv/data/feed.db /srv/train.db; chmod a+r /srv/train.db; cp "$here/pgo_seed.py" "$dir/pgo_train.py" ;;
+        lab) # every experiment in one build, switched by TONIO_LAB when the server starts
+            patched tonio TONIO https://github.com/h0rv/tonio.git rings
+            patched tonio TONIO https://github.com/h0rv/tonio.git lab
+            patched goroutines GOROUTINES https://github.com/h0rv/python-goroutines.git rings.goroutines
+            cp "$here/patches/wal_vfs.h" "$dir/"
+            sed -i -e 's/^static int module_exec(PyObject \*m) {/#include "wal_vfs.h"\n&\n    if (install_extensions()) { PyErr_SetString(PyExc_RuntimeError, "SQLite extensions"); return -1; }/' "$dir/btreedb.c"
+            grep -q install_extensions "$dir/btreedb.c" ;;
         sym) env+=(CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_RELEASE_DEBUG=1) ;;
         *) patched tonio TONIO https://github.com/h0rv/tonio.git "$word" ;;
     esac
