@@ -28,7 +28,7 @@ jobs:
           case ${{ matrix.name }} in
               untouched) tonio='' gor='' ;;
               previous) tonio='rings lab kernel kernel2 kernel3' gor='rings later' ;;
-              native) tonio='rings lab kernel kernel2 kernel3 kernel4 kernel5 order' gor='rings later native closing' ;;
+              native) tonio='rings lab kernel kernel2 kernel3 kernel4 kernel5 order quiet' gor='rings later native closing' ;;
           esac
           for p in $tonio; do git -C tonio apply --index "$PWD/ramp/rampcheck/patches/$p.patch"; done
           for p in $gor; do git -C gor apply --index "$PWD/ramp/rampcheck/patches/$p.goroutines.patch"; done
@@ -48,12 +48,15 @@ jobs:
               (cd "$1" && TONIO_LAB=$2 timeout 600 python -m pytest -q --noconftest "$3" 2>&1 | tail -40) || failed=1
           }
           all=nativehttp,count,multi,noevent,aged,prefetch,plaincall
+          quiet=nativehttp,count,noevent,ontime,prefetch,quiet
           check tonio '' tests/colored/test_uring_net.py
           list=('')
           if [ ${{ matrix.name }} = native ]; then
               check tonio '' tests/colored/test_uring_http.py
               check gor '' tests/test_serve_http_native.py
-              list=('' nativehttp "$all")
+              list=('' nativehttp "$all" "$quiet")
+              check tonio quiet tests/colored/test_uring_net.py
+              check tonio quiet tests/colored/test_uring_http.py
           fi
           for words in "${list[@]}"; do check gor "$words" tests/test_serve_http.py; check gor "$words" tests/test_serve_uring.py; done
           exit $failed

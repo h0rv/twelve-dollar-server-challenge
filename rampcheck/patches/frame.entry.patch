@@ -1,0 +1,160 @@
+--- a/btreedb.c
++++ b/btreedb.c
+@@ -222,6 +222,11 @@
+     o->data = PyBytes_AS_STRING(o->bytes);
+     o->cap = guess + 256;
+ }
++
++/* A reply can carry its HTTP head, so that it is built once, where it is sent from. The body follows the head
++   and its length is only known at the end, so the head has room for a length of `digits` digits. */
++static const char HEAD_LENGTH[] = "\r\nContent-Length: ";
++static const char HEAD_END[] = "\r\n\r\n";
+ 
+ static void out_free(Out *o) {
+     if (o->bytes) Py_CLEAR(o->bytes);
+@@ -264,7 +269,31 @@
+     if (dst) {
+         memcpy(dst, l->text, LIT_MAX);
+         o->len += l->len;
++    }
++}
++
++static void head_begin(Out *o, PyObject *head, int digits) {
++    if (!head) return;
++    out_bytes(o, PyBytes_AS_STRING(head), (size_t)PyBytes_GET_SIZE(head));
++    out_bytes(o, HEAD_LENGTH, sizeof HEAD_LENGTH - 1);
++    out_bytes(o, "00000000", (size_t)digits);
++    out_bytes(o, HEAD_END, sizeof HEAD_END - 1);
++}
++
++/* Fill in the length. The body moves when its length does not have the expected number of digits. */
++static void head_end(Out *o, PyObject *head, int digits) {
++    if (!head || o->failed) return;
++    size_t at = (size_t)PyBytes_GET_SIZE(head) + sizeof HEAD_LENGTH - 1;
++    size_t body = at + (size_t)digits + sizeof HEAD_END - 1, n = o->len - body;
++    char text[24];
++    int used = snprintf(text, sizeof text, "%zu", n);
++    if (used != digits) {
++        if (used > digits && !out_room(o, (size_t)(used - digits))) return;
++        size_t to = at + (size_t)used;
++        memmove(o->data + to, o->data + body - (sizeof HEAD_END - 1), n + sizeof HEAD_END - 1);
++        o->len = to + sizeof HEAD_END - 1 + n;
+     }
++    memcpy(o->data + at, text, (size_t)used);
+ }
+ 
+ static const char DIGIT_PAIRS[] =
+@@ -1666,7 +1695,7 @@
+ }
+ 
+ static PyObject *finish_read(Conn *c, int status, Out *o, sqlite3_stmt **cache, const char *sql,
+-                             long long *param) {
++                             long long *param, PyObject *head) {
+     PyObject *result;
+     if (status == 1) {
+         c->n_btree++;
+@@ -1685,18 +1714,45 @@
+         c->n_fallback++;
+         hold_end(c);
+         result = sql_one(c, cache, sql, param);
++        if (head && result && PyBytes_Check(result)) {
++            PyObject *body = result;
++            result = PyBytes_FromFormat("%s%s%zd%s", PyBytes_AS_STRING(head), HEAD_LENGTH, PyBytes_GET_SIZE(body),
++                                        HEAD_END);
++            if (result) PyBytes_ConcatAndDel(&result, body);
++            else Py_DECREF(body);
++        }
+     }
+     out_free(o);
+     return result;
+ }
+ 
+-static PyObject *Conn_feed(Conn *c, PyObject *unused) {
++#define FEED_DIGITS 4
++#define ONE_DIGITS 3
++
++/* The optional last argument of feed and post: a status line and headers, as bytes. */
++static int head_arg(PyObject *const *args, Py_ssize_t nargs, Py_ssize_t at, const char *name, PyObject **head) {
++    if (nargs < at || nargs > at + 1) {
++        PyErr_Format(PyExc_TypeError, "%s takes %zd or %zd arguments", name, at, at + 1);
++        return 0;
++    }
++    *head = nargs > at && args[at] != Py_None ? args[at] : NULL;
++    if (*head && (!PyBytes_Check(*head) || strlen(PyBytes_AS_STRING(*head)) != (size_t)PyBytes_GET_SIZE(*head))) {
++        PyErr_SetString(PyExc_TypeError, "head must be bytes without a zero byte");
++        return 0;
++    }
++    return 1;
++}
++
++static PyObject *Conn_feed(Conn *c, PyObject *const *args, Py_ssize_t nargs) {
++    PyObject *head;
++    if (!head_arg(args, nargs, 0, "feed", &head)) return NULL;
+     PyMutex_Lock(&c->lock);
+     PyObject *result = NULL;
+     if (conn_check(c)) {
+         Out o;
+         out_init(&o);
+         out_direct(&o, c->feed_size);
++        head_begin(&o, head, FEED_DIGITS);
+         int owned, mask = lab[L_WALK] ? 0 : (1 << C_COUNT) - 1, status = 0;
+         if (read_begin(c, mask, &owned)) {
+             Held held;
+@@ -1705,16 +1761,20 @@
+             held_release(&held);
+             if (!read_end(c, mask, owned)) status = 0;
+         }
++        if (status == 1) head_end(&o, head, FEED_DIGITS);
++        if (o.failed) status = 0;
+         if (status == 1)
+             c->feed_size = o.len;
+-        result = finish_read(c, status, &o, &c->feed_stmt, c->plan->feed_sql, NULL);
++        result = finish_read(c, status, &o, &c->feed_stmt, c->plan->feed_sql, NULL, head);
+     }
+     PyMutex_Unlock(&c->lock);
+     return result;
+ }
+ 
+-static PyObject *Conn_post(Conn *c, PyObject *arg) {
+-    long long id = PyLong_AsLongLong(arg);
++static PyObject *Conn_post(Conn *c, PyObject *const *args, Py_ssize_t nargs) {
++    PyObject *head;
++    if (!head_arg(args, nargs, 1, "post", &head)) return NULL;
++    long long id = PyLong_AsLongLong(args[0]);
+     if (id == -1 && PyErr_Occurred()) return NULL;
+     PyMutex_Lock(&c->lock);
+     PyObject *result = NULL;
+@@ -1722,6 +1782,7 @@
+         Out o;
+         out_init(&o);
+         out_direct(&o, c->one_size);
++        head_begin(&o, head, ONE_DIGITS);
+         int owned, mask = lab[L_WALK] ? 0 : (1 << C_ROW) | (1 << C_JOIN) | (1 << C_LIKES), status = 0;
+         if (read_begin(c, mask, &owned)) {
+             Held held;
+@@ -1730,9 +1791,11 @@
+             held_release(&held);
+             if (!read_end(c, mask, owned)) status = 0;
+         }
++        if (status == 1) head_end(&o, head, ONE_DIGITS);
++        if (o.failed) status = 0;
+         if (status == 1)
+             c->one_size = o.len;
+-        result = finish_read(c, status, &o, &c->one_stmt, c->plan->one_sql, &id);
++        result = finish_read(c, status, &o, &c->one_stmt, c->plan->one_sql, &id, head);
+     }
+     PyMutex_Unlock(&c->lock);
+     return result;
+@@ -1841,8 +1904,10 @@
+     {"execute", (PyCFunction)Conn_execute, METH_VARARGS, "execute(sql, params=()) -> list of row tuples; TEXT comes back as bytes"},
+     {"executescript", (PyCFunction)Conn_executescript, METH_O, "run several statements, no results"},
+     {"changes", (PyCFunction)Conn_changes, METH_NOARGS, "rows changed by the last INSERT, UPDATE or DELETE"},
+-    {"feed", (PyCFunction)Conn_feed, METH_NOARGS, "bytes of the FEED query result"},
+-    {"post", (PyCFunction)Conn_post, METH_O, "bytes of the ONE query result for an id, or None"},
++    {"feed", (PyCFunction)(void (*)(void))Conn_feed, METH_FASTCALL,
++     "feed(head=None) -> bytes of the FEED query result, behind the HTTP head and its length if one is given"},
++    {"post", (PyCFunction)(void (*)(void))Conn_post, METH_FASTCALL,
++     "post(id, head=None) -> the same for the ONE query and an id, or None"},
+     {"stats", (PyCFunction)Conn_stats, METH_NOARGS, "counters for tests and measurements"},
+     {"close", (PyCFunction)Conn_close, METH_NOARGS, NULL},
+     {"__enter__", (PyCFunction)Conn_enter, METH_NOARGS, "BEGIN"},

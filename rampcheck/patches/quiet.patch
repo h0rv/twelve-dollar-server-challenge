@@ -1,0 +1,470 @@
+diff --git c/src/uring/api.rs i/src/uring/api.rs
+index 803cc92..6881613 100644
+--- c/src/uring/api.rs
++++ i/src/uring/api.rs
+@@ -4,7 +4,8 @@ use super::*;
+ use crate::http::HeadParser;
+ use stream::UringAcceptor;
+ 
+-/// One HTTP/1 response as the bytes that go out.
++/// One HTTP/1 response as the bytes that go out. With an empty status, the payload is a whole
++/// response that already has its status line and headers.
+ pub(super) fn frame<'py>(
+     py: Python<'py>,
+     status: &Bound<'_, PyBytes>,
+@@ -12,6 +13,17 @@ pub(super) fn frame<'py>(
+     close: bool,
+ ) -> PyResult<Bound<'py, PyBytes>> {
+     let (status, body) = (status.as_bytes(), payload.as_bytes());
++    if status.is_empty() {
++        if !close {
++            return Ok(payload.as_unbound().clone_ref(py).into_bound(py));
++        }
++        let end = body
++            .windows(4)
++            .position(|w| w == b"\r\n\r\n")
++            .ok_or_else(|| PyValueError::new_err("HTTP response without the end of its headers"))?;
++        let frame = [&body[..end], b"\r\nConnection: close", &body[end..]].concat();
++        return Ok(PyBytes::new(py, &frame));
++    }
+     let mut decimal = [0u8; 20];
+     let mut n = body.len();
+     let mut at = decimal.len();
+@@ -337,6 +349,7 @@ impl Uring {
+             accept_probing: false,
+             ring_retry_at: None,
+             starved: Vec::new(),
++            hurry: false,
+             ready: VecDeque::new(),
+             overdue: VecDeque::new(),
+             notes: Vec::new(),
+@@ -517,6 +530,8 @@ fn collect_stats(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+         d.set_item("cq_recv", s.cq_recv)?;
+         d.set_item("cq_send", s.cq_send)?;
+         d.set_item("cq_other", s.cq_other)?;
++        d.set_item("quiet_sent", s.quiet_sent)?;
++        d.set_item("quiet_refused", s.quiet_refused)?;
+         d.set_item("renewed", s.renewed)?;
+         d.set_item("accepted", s.accepted)?;
+         d.set_item("rejected", s.rejected)?;
+diff --git c/src/uring/driver.rs i/src/uring/driver.rs
+index d515ccb..a8e5c32 100644
+--- c/src/uring/driver.rs
++++ i/src/uring/driver.rs
+@@ -85,6 +85,7 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
+         }
+         r.cfg.lazy_rings
+     });
++    let quiet = inner(|r| r.cfg.lab.quiet);
+     //: Collect first so ready work on any ring prevents a blocking wait on ring 0.
+     if lazy {
+         enter_others();
+@@ -117,7 +118,8 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
+             || !r.starved.is_empty()
+             || !r.ready.is_empty()
+             || !r.overdue.is_empty()
+-            || overflowed;
++            || overflowed
++            || quiet && (std::mem::take(&mut r.hurry) || !r.notes.is_empty());
+         let limit = match (timeout, r.timeout()) {
+             (Some(a), Some(b)) => Some(a.min(b)),
+             (a, b) => a.or(b),
+@@ -175,6 +177,11 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
+             r.sweep_idle();
+         }
+     });
++    if quiet {
++        inner(|r| r.settle(0));
++        //: the memory of these replies is free again before the next ones are built
++        drain_graveyard();
++    }
+     //: these accepts finish inside the submit, so the drains below already see the connections
+     if inner(|r| r.cfg.lab.count && r.accept_waiting()) {
+         for k in 0..inner(|r| r.rings.len()) {
+@@ -274,6 +281,9 @@ fn enter_others() -> bool {
+         //: EBUSY means completions are waiting, and the drain below takes them
+         let _ = enter_raw(fd, n, 0, None);
+     }
++    if any {
++        inner(|r| (1..r.rings.len()).for_each(|k| r.settle(k)));
++    }
+     any
+ }
+ 
+@@ -292,6 +302,14 @@ fn flush(ring: usize, least: u32) -> bool {
+     let Some((fd, n)) = todo else { return false };
+     //: entries the kernel refuses stay queued for the enter that ends the pass
+     let _ = submit_raw(fd, n);
++    let quiet = inner(|r| {
++        r.settle(ring);
++        r.cfg.lab.quiet
++    });
++    if quiet {
++        //: quiet sends do not count against the budget of a pass, which must not keep every reply it has sent
++        drain_graveyard();
++    }
+     true
+ }
+ 
+@@ -353,7 +371,7 @@ fn dispatch(py: Python<'_>, cqe: Cqe, ring: usize) {
+     let gn = (cqe.user_data >> 32) as u32 & 0xFF_FFFF;
+     match op {
+         T_RECV => recv_done(py, cqe, slot, gn, ring, None),
+-        T_SEND => send_done(cqe, slot, gn),
++        T_SEND | T_QUIET => send_done(cqe, slot, gn, op == T_QUIET),
+         T_ACCEPT => accept_done(py, cqe, slot, ring),
+         T_CLOSE | T_SHUTDOWN | T_CANCEL => inner(|r| {
+             r.stats.cq_other += 1;
+@@ -600,62 +618,35 @@ fn eof_received(py: Python<'_>, slot: u32, gn: u32) -> bool {
+     }
+ }
+ 
+-fn send_done(cqe: Cqe, slot: u32, gn: u32) {
++fn send_done(cqe: Cqe, slot: u32, gn: u32, quiet: bool) {
+     inner(|r| {
+         r.stats.cq_send += 1;
++        r.stats.quiet_refused += u64::from(quiet);
+         if !r.conn_live(slot, gn) {
+             return;
+         }
+-        let res = cqe.res;
++        let mut res = cqe.res;
+         let c = &mut r.conns[slot as usize];
+-        c.sending = false;
+-        c.inflight -= 1;
+-        if c.dead {
+-            if let Some(b) = c.q.pop_front() {
+-                r.graveyard.push(b.into_any());
+-            }
+-            r.maybe_free(slot);
+-            return;
++        if quiet {
++            c.quiet = None;
++            c.full = true;
++        } else if res > 0 {
++            c.full = false;
+         }
+-        if res <= 0 {
++        let refused = quiet && res == -libc::EAGAIN;
++        if refused {
++            res = 0;
++        }
++        if res <= 0 && !refused && !c.dead {
+             // A failed send cancels what was linked behind it.
++            c.sending = false;
++            c.inflight -= 1;
+             c.chain_sent = false;
+             r.lose(slot, Some(if res < 0 { -res } else { libc::EPIPE }));
+             r.maybe_free(slot);
+             return;
+         }
+-        c.off += res as usize;
+-        // SAFETY: the front of the queue is a live bytes object.
+-        let front = unsafe { ffi::PyBytes_Size(c.q.front().expect("send without data").as_ptr()) as usize };
+-        if c.off >= front {
+-            c.off = 0;
+-            c.qbytes -= front;
+-            if let Some(b) = c.q.pop_front() {
+-                r.graveyard.push(b.into_any());
+-            }
+-        } else {
+-            r.stats.send_short += 1;
+-            c.chain_sent = false;
+-        }
+-        let c = &mut r.conns[slot as usize];
+-        if r.cfg.idle_timeout.is_some() && !c.stream {
+-            c.idle_since = Some(r.now);
+-        }
+-        if c.paused_writes && c.qbytes <= r.cfg.low_water {
+-            c.paused_writes = false;
+-            let gn = c.gn;
+-            r.notes.push((slot, gn, Note::ResumeWriting));
+-        }
+-        if c.wr_waiting && c.qbytes <= r.cfg.low_water {
+-            let gn = c.gn;
+-            r.notes.push((slot, gn, Note::WakeWrite));
+-        }
+-        if !c.q.is_empty() {
+-            r.pump_send(slot);
+-        } else if c.closing {
+-            r.finish_graceful(slot);
+-        }
+-        r.maybe_free(slot);
++        r.sent(slot, res.max(0) as usize);
+     });
+ }
+ 
+diff --git c/src/uring/mod.rs i/src/uring/mod.rs
+index 968ebb5..158a5bd 100644
+--- c/src/uring/mod.rs
++++ i/src/uring/mod.rs
+@@ -52,8 +52,8 @@ use pyo3::{
+ };
+ use raw::{
+     ACCEPT_MULTISHOT, BufRing, CQE_F_BUFFER, CQE_F_MORE, Cqe, OP_ACCEPT, OP_ASYNC_CANCEL, OP_CLOSE, OP_POLL_ADD, OP_RECV,
+-    OP_SEND, OP_SHUTDOWN, Options, POLL_ADD_MULTI, RECV_MULTISHOT, RECV_POLL_FIRST, Raw, SQE_BUFFER_SELECT, SQE_FIXED_FILE, SQE_IO_HARDLINK,
+-    SQE_IO_LINK, Sqe,
++    OP_SEND, OP_SHUTDOWN, Options, POLL_ADD_MULTI, RECV_MULTISHOT, RECV_POLL_FIRST, Raw, SQE_BUFFER_SELECT, SQE_CQE_SKIP, SQE_FIXED_FILE,
++    SQE_IO_HARDLINK, SQE_IO_LINK, Sqe,
+ };
+ 
+ const T_ACCEPT: u64 = 1;
+@@ -64,6 +64,7 @@ const T_CLOSE: u64 = 5;
+ const T_CANCEL: u64 = 6;
+ const T_MIO: u64 = 7;
+ const T_RWAKE: u64 = 8;
++const T_QUIET: u64 = 9;
+ const BGID: u16 = 1;
+ const MAX_RINGS: u32 = 16;
+ const RETRY_ACCEPT_AFTER: Duration = Duration::from_millis(50);
+@@ -75,6 +76,8 @@ const COUNT_MAX: u32 = 128;
+ //  slots, and some more stay free for connections that arrive before its cancellation
+ const MULTI_TAKES: u32 = 4096;
+ const MULTI_SPARE: u32 = 1024;
++//: a longer send often fills the socket buffer, and would then need a second entry
++const QUIET_MAX: usize = 32_768;
+ //: Before Linux 6.10 or so, an entry on a direct descriptor keeps every descriptor closed after it was
+ //  submitted in memory, about 4 KB each, until the entry completes. A multishot receive can last as long as
+ //  its connection, so after this many closes the receives armed before them are cancelled and armed again.
+@@ -137,6 +140,8 @@ struct Lab {
+     count: bool,
+     //: make the protocol of a connection when its first bytes arrive
+     late: bool,
++    //: sends that succeed at once leave no completion
++    quiet: bool,
+ }
+ 
+ impl Lab {
+@@ -168,6 +173,7 @@ impl Lab {
+                 "classcall" => (lab.plaincall, lab.classcall) = (true, true),
+                 "count" => lab.count = true,
+                 "late" => lab.late = true,
++                "quiet" => lab.quiet = true,
+                 _ => {}
+             }
+         }
+@@ -234,6 +240,8 @@ struct Stats {
+     cq_recv: u64,
+     cq_send: u64,
+     cq_other: u64,
++    quiet_sent: u64,
++    quiet_refused: u64,
+     accepted: u64,
+     rejected: u64,
+     closed: u64,
+@@ -329,6 +337,10 @@ struct Conn {
+     shutdown_sent: bool,
+     fd_closed: bool,
+     sending: bool,
++    //: the position in the ring of a quiet send whose result is not known yet
++    quiet: Option<u32>,
++    //: the socket refused a quiet send, so sends wait for room until one completes
++    full: bool,
+     paused_writes: bool,
+     off: usize,
+     qbytes: usize,
+@@ -396,6 +408,8 @@ struct RingState {
+     used: u32,
+     //: accept entries in flight on this ring
+     accepts: u32,
++    //: quiet sends in the order of their positions, with the connection of each
++    quiet: VecDeque<(u32, u32)>,
+ }
+ 
+ impl RingState {
+@@ -413,6 +427,7 @@ impl RingState {
+             table: o.table,
+             used: 0,
+             accepts: 0,
++            quiet: VecDeque::new(),
+         };
+         if direct {
+             ring.raw
+@@ -466,6 +481,8 @@ struct Inner {
+     accept_probing: bool,
+     ring_retry_at: Option<Instant>,
+     starved: Vec<(u32, u32)>,
++    //: something waits for a quiet send, which will not end a wait by itself
++    hurry: bool,
+     ready: VecDeque<(Cqe, usize, Instant, Option<Py<PyBytes>>)>,
+     //: with `ontime`, the requests that waited too long, oldest first
+     overdue: VecDeque<(Cqe, usize, Instant, Option<Py<PyBytes>>)>,
+@@ -676,6 +693,7 @@ impl Inner {
+         let fixed = self.fixed();
+         let c = &mut self.conns[slot as usize];
+         if !c.used || c.sending || c.dead {
++            self.hurry |= c.quiet.is_some();
+             return;
+         }
+         let Some(front) = c.q.front() else { return };
+@@ -698,6 +716,18 @@ impl Inner {
+             ..Default::default()
+         };
+         if !link {
++            let r = &mut self.rings[ring];
++            if self.cfg.lab.quiet && !c.full && !c.stream && n <= QUIET_MAX && r.backlog.is_empty() && r.raw.room() > 0 {
++                //: MSG_DONTWAIT makes the kernel report a full socket instead of waiting for room, so the
++                //  result of every quiet send is known when the enter that submits it returns
++                send.flags = fixed | SQE_CQE_SKIP;
++                send.op_flags |= libc::MSG_DONTWAIT as u32;
++                send.user_data = tag(T_QUIET, gn, slot);
++                let position = r.raw.position();
++                c.quiet = Some(position);
++                r.quiet.push_back((position, slot));
++                self.hurry |= c.q.len() > 1 || c.paused_writes || c.closing;
++            }
+             self.push_group(ring, &[send]);
+             return;
+         }
+@@ -817,9 +847,87 @@ impl Inner {
+             self.finish_graceful(slot);
+         } else if !c.sending {
+             self.pump_send(slot);
++        } else {
++            self.hurry |= c.quiet.is_some();
+         }
+     }
+ 
++    /// Finish the quiet sends that ring `k` has submitted. Runs after every enter, before any handler can
++    /// queue more bytes.
++    fn settle(&mut self, k: usize) {
++        //: a failure may be among the completions that did not fit
++        if self.rings[k].quiet.is_empty() || self.rings[k].raw.cq_overflowed() {
++            return;
++        }
++        while let Some(cqe) = self.rings[k].raw.unseen() {
++            let slot = cqe.user_data as u32;
++            if cqe.user_data >> 56 == T_QUIET && self.conn_live(slot, (cqe.user_data >> 32) as u32 & 0xFF_FFFF) {
++                self.conns[slot as usize].quiet = None;
++            }
++        }
++        while let Some(&(position, slot)) = self.rings[k].quiet.front() {
++            if !self.rings[k].raw.taken(position) {
++                break;
++            }
++            self.rings[k].quiet.pop_front();
++            let c = &mut self.conns[slot as usize];
++            if c.quiet != Some(position) {
++                continue;
++            }
++            c.quiet = None;
++            self.stats.quiet_sent += 1;
++            // SAFETY: the front of the queue is the live bytes object that was sent.
++            let all = unsafe { ffi::PyBytes_Size(c.q.front().expect("send without data").as_ptr()) as usize };
++            let sent = all - c.off;
++            self.sent(slot, sent);
++        }
++    }
++
++    /// Account for a send that is over, after `n` of its bytes went out.
++    fn sent(&mut self, slot: u32, n: usize) {
++        let c = &mut self.conns[slot as usize];
++        c.sending = false;
++        c.inflight -= 1;
++        if c.dead {
++            if let Some(b) = c.q.pop_front() {
++                self.graveyard.push(b.into_any());
++            }
++            self.maybe_free(slot);
++            return;
++        }
++        c.off += n;
++        // SAFETY: the front of the queue is a live bytes object.
++        let front = unsafe { ffi::PyBytes_Size(c.q.front().expect("send without data").as_ptr()) as usize };
++        if c.off >= front {
++            c.off = 0;
++            c.qbytes -= front;
++            if let Some(b) = c.q.pop_front() {
++                self.graveyard.push(b.into_any());
++            }
++        } else {
++            self.stats.send_short += 1;
++            c.chain_sent = false;
++        }
++        if self.cfg.idle_timeout.is_some() && !c.stream {
++            c.idle_since = Some(self.now);
++        }
++        if c.paused_writes && c.qbytes <= self.cfg.low_water {
++            c.paused_writes = false;
++            let gn = c.gn;
++            self.notes.push((slot, gn, Note::ResumeWriting));
++        }
++        if c.wr_waiting && c.qbytes <= self.cfg.low_water {
++            let gn = c.gn;
++            self.notes.push((slot, gn, Note::WakeWrite));
++        }
++        if !c.q.is_empty() {
++            self.pump_send(slot);
++        } else if c.closing {
++            self.finish_graceful(slot);
++        }
++        self.maybe_free(slot);
++    }
++
+     fn finish_graceful(&mut self, slot: u32) {
+         let c = &mut self.conns[slot as usize];
+         if !c.lost_queued {
+diff --git c/src/uring/raw.rs i/src/uring/raw.rs
+index ab3040b..c1d09ff 100644
+--- c/src/uring/raw.rs
++++ i/src/uring/raw.rs
+@@ -23,6 +23,8 @@ pub(super) const SQE_FIXED_FILE: u8 = 1 << 0;
+ pub(super) const SQE_IO_LINK: u8 = 1 << 2;
+ pub(super) const SQE_IO_HARDLINK: u8 = 1 << 3;
+ pub(super) const SQE_BUFFER_SELECT: u8 = 1 << 5;
++//: no completion unless the entry fails
++pub(super) const SQE_CQE_SKIP: u8 = 1 << 6;
+ 
+ pub(super) const CQE_F_BUFFER: u32 = 1;
+ pub(super) const CQE_F_MORE: u32 = 1 << 1;
+@@ -223,6 +225,8 @@ pub(super) struct Raw {
+     cqes: *const Cqe,
+     tail: u32,
+     head: u32,
++    //: completions before this one have been shown by `unseen`
++    seen: u32,
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -298,6 +302,7 @@ impl Raw {
+                 cqes: base.add(p.cq_off.cqes as usize).cast(),
+                 tail: 0,
+                 head: 0,
++                seen: 0,
+                 _rings: rings,
+                 _sqes_map: sqes_map,
+             })
+@@ -353,6 +358,33 @@ impl Raw {
+         self.tail = self.tail.wrapping_add(1);
+     }
+ 
++    /// The position the next pushed entry gets.
++    pub(super) fn position(&self) -> u32 {
++        self.tail
++    }
++
++    /// The kernel has taken the entry at this position. Positions wrap.
++    pub(super) fn taken(&self, position: u32) -> bool {
++        // SAFETY: sq_head points into the live mapping.
++        let head = unsafe { (*self.sq_head).load(Ordering::Acquire) };
++        head.wrapping_sub(position).cast_signed() > 0
++    }
++
++    /// The next completion that neither this nor `peek` has returned yet. It stays in the queue.
++    pub(super) fn unseen(&mut self) -> Option<Cqe> {
++        if self.seen.wrapping_sub(self.head).cast_signed() < 0 {
++            self.seen = self.head;
++        }
++        // SAFETY: cq_tail points into the live mapping.
++        if self.seen == unsafe { (*self.cq_tail).load(Ordering::Acquire) } {
++            return None;
++        }
++        // SAFETY: the slot lies between the head and the tail we just read.
++        let cqe = unsafe { *self.cqes.add((self.seen & self.cq_mask) as usize) };
++        self.seen = self.seen.wrapping_add(1);
++        Some(cqe)
++    }
++
+     pub(super) fn cq_ready(&self) -> bool {
+         // SAFETY: cq_tail points into the live mapping.
+         self.head != unsafe { (*self.cq_tail).load(Ordering::Acquire) }

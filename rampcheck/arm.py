@@ -20,11 +20,17 @@ CHANGES = {
     "vfs": [('os.environ["SQLITE_PATH"], "unix-excl")', 'os.environ["SQLITE_PATH"], "wal-batch")')],
     "rings": [("            wait_max=WAIT_TIME,\n", "            wait_max=WAIT_TIME,\n            open_rings=True,\n")],
     #: the environment that run.sh sets turns these on, and the ones after thp need the lab build
-    **dict.fromkeys(["thp", "multi", "renew", "renew32", "noevent", "pollfirst", "newest", "newest512", "aged", "aged256", "oldest", "quickack", "defer", "rcvbuf", "reno", "pcache", "buf1k", "buf512", "flush32", "flush8", "prefetch", "hugetext", "plaincall", "count", "late", "classcall", "nativehttp", "ontime", "ontime300", "btrekey", "bthold", "btnolast", "btcopy", "btdirect", "bttail", "btwalk", "btpin", "btfetch"], []),
+    **dict.fromkeys(["thp", "multi", "renew", "renew32", "noevent", "pollfirst", "newest", "newest512", "aged", "aged256", "oldest", "quickack", "defer", "rcvbuf", "reno", "pcache", "buf1k", "buf512", "flush32", "flush8", "prefetch", "hugetext", "plaincall", "count", "late", "classcall", "nativehttp", "ontime", "ontime300", "quiet", "btrekey", "bthold", "btnolast", "btcopy", "btdirect", "bttail", "btwalk", "btpin", "btfetch"], []),
     "b128": [("            wait_max=WAIT_TIME,\n", "            wait_max=WAIT_TIME,\n            cqe_budget=128,\n")],
 }
 
 CHANGES |= PYTHON_WORDS
+#: btreedb writes the status line, the headers and the row into one bytes object, which is then sent as it is
+CHANGES["btframe"] = [
+    ("                    return OK, self.db.feed()\n", '                    return b"", self.db.feed(OK)\n'),
+    ("                        row = self.db.post(post)\n", "                        row = self.db.post(post, OK)\n"),
+    ("                        return (OK, row) if row else error(", '                        return (b"", row) if row else error('),
+]
 #: cost.sh and run.sh turn these on, in a gil build
 CHANGES |= {"jit": [], "mimalloc": []}
 arm, source, target = sys.argv[1:]

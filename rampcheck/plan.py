@@ -65,13 +65,9 @@ PYV3, OWN, GIL = (DIRECT.replace("+closing:", f"+closing+{words}:") for words in
 AGED6 = DIRECT.replace("+kernel5+", "+kernel5+order+") + "+prefetch"
 ONTIME, INORDER = AGED6.replace("+aged+", "+ontime+"), AGED6.replace("+aged+", "+")
 RULES = [f"{AGED6}@300000", f"{ONTIME}@300000", f"{INORDER}@300000", f"{ONTIME}@310000"]
-jobs = [
-    {
-        "name": f"final {n}", "order": ",".join(RULES if n % 2 else RULES[::-1]),
-        "users": 240000, "hold": 300, "target": 99, "profile": 0, "climb": 0, "cap": "1750M", "fresh": 0,
-    }
-    for n in range(1, 9)
-]
+#: sends that leave no completion, and replies that btreedb writes together with their HTTP head
+QUIET = ONTIME.replace("+order+", "+order+quiet+frame+") + "+quiet"
+jobs = machines(6, "reply", QUIET, f"{QUIET}+btframe", base=ONTIME, shape="full")
 HERE = Path(__file__).parent
 ENTRY = HERE.parent / "submissions/python-goroutines-iouring-v5-h0rv"
 #: the files that each word of a build's name uses, so that a build is made again only when one of them changes
@@ -80,7 +76,7 @@ USES = {
     "lab": ["patches/rings.patch", "patches/lab.patch", "patches/rings.goroutines.patch", "patches/wal_vfs.h"],
     "btree": ["patches/btree.entry.patch"],
     "later": ["patches/later.goroutines.patch"], "layout": ["patches/layout.goroutines.patch"],
-    "native": ["patches/native.goroutines.patch"], "closing": ["patches/closing.goroutines.patch"],
+    "frame": ["patches/frame.entry.patch"], "native": ["patches/native.goroutines.patch"], "closing": ["patches/closing.goroutines.patch"],
 }
 
 USES |= {

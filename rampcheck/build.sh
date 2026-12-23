@@ -27,6 +27,8 @@ if [[ +$name+ == *+btree+* ]]; then git -C "$dir" apply "$here/patches/btree.ent
 for word in ${name//+/ }; do
     case $word in
         base | btree | pyv3 | bolt) ;;
+        frame) # btreedb writes the HTTP head in front of the row (needs btree, and quiet for TonIO's side)
+            patch -s -p1 -d "$dir" <"$here/patches/frame.entry.patch" ;;
         gil) # The GIL is on, and one thread runs everything. This arm only measures what free threading costs.
             patched tonio TONIO https://github.com/h0rv/tonio.git gil.tonio
             patched goroutines GOROUTINES https://github.com/h0rv/python-goroutines.git gil.goroutines
