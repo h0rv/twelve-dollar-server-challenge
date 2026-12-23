@@ -54,14 +54,15 @@ CODE = "hugetext+plaincall+prefetch"
 TOGETHER = f"{ALL}+{PYTHON}+{READS}+{CODE}"
 #: without the poll before a receive, and with accepts only for connections that wait
 LEAN = f"{built('btree+later+kernel+kernel2+kernel3')}+count+{PYTHON}+{READS}".replace("+pollfirst", "")
+V5 = LEAN.split(":")[0] + ":v5"
 jobs = [
-    #: the official final: a 60 s ramp and a 5 minute hold, at the load where v5 is close to failing at 240,000
+    #: with the connection table of the box: v5 held 230,000 there and failed 240,000
     {
-        "name": f"final {n}", "order": f"{TOGETHER}@280000,{LEAN}+{CODE}@290000,{LEAN}+{CODE}@300000,{LEAN}+{CODE}@310000",
+        "name": f"final {n}", "order": f"{V5}@230000,{V5}@240000,{LEAN}+{CODE}@290000,{LEAN}+{CODE}@300000",
         "users": 240000, "hold": 300, "target": 99, "profile": 0, "climb": 0, "cap": "1750M", "fresh": 0,
     }
-    for n in range(1, 11)
-] + machines(6, "extras", f"{LEAN}+hugetext", f"{LEAN}+plaincall+prefetch", TOGETHER, base=LEAN, shape="full")
+    for n in range(1, 7)
+] + machines(2, "table", V5, base=LEAN, shape="full")
 HERE = Path(__file__).parent
 ENTRY = HERE.parent / "submissions/python-goroutines-iouring-v5-h0rv"
 #: the files that each word of a build's name uses, so that a build is made again only when one of them changes

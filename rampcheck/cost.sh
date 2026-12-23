@@ -18,7 +18,11 @@ systemctl stop apt-daily.timer apt-daily-upgrade.timer unattended-upgrades docke
 sysctl -qw kernel.io_uring_disabled=0
 cp /srv/data/tokens.json /tokens.json
 # The same network as in run.sh.
-ip netns add server; ip netns add users
+# Linux sizes the table of open connections by memory, one bucket per 128 KB: 16,384 on the box, and many more here. With
+# 300,000 connections each packet then searches a chain of about 18, so the server gets a table of the box's size.
+sysctl -qw net.ipv4.tcp_child_ehash_entries=16384; ip netns add server
+sysctl -qw net.ipv4.tcp_child_ehash_entries=0; ip netns add users
+echo "TABLE server=$(ip netns exec server cat /proc/sys/net/ipv4/tcp_ehash_entries) users=$(ip netns exec users cat /proc/sys/net/ipv4/tcp_ehash_entries)"
 ip link add s0 netns server type veth peer name u0 netns users
 ip -n server addr add 10.9.200.1/16 dev s0; ip -n server link set s0 up; ip -n server link set lo up
 for i in $(seq 1 130); do ip -n users addr add "10.9.0.$i/16" dev u0; done
