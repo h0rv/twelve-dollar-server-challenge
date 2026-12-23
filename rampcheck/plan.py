@@ -71,13 +71,19 @@ QUIET = ONTIME.replace("+order+", "+order+quiet+frame+") + "+quiet"
 ONECALL = f"{DIRECT}+prefetch"
 #: the slow replies come at the end of the ramp, while the WAL still grows, so these copy it at other times
 WAL = [f"{ONECALL}{word}@290000" for word in ("", "+ckpt", "+ckptnever", "+restart16k", "+restart256k")]
-jobs = [
-    {
-        "name": f"wal {n + 1}", "order": ",".join(WAL[n % 5 :] + WAL[: n % 5]),
-        "users": 240000, "hold": 120, "target": 99, "profile": 0, "climb": 0, "cap": "1750M", "fresh": 0,
-    }
-    for n in range(15)
-]
+#: the finished v6 against the build with switches that it comes from, and v5 just above what the box accepts
+CLEAN = "clean:thp"
+V6 = [f"{CLEAN}@270000", f"{CLEAN}@280000", f"{CLEAN}@290000", f"{ONECALL}@280000", "base:v5@240000"]
+
+
+def probe(name, order):
+    return {"name": name, "order": ",".join(order), "users": 240000, "hold": 120, "target": 99, "profile": 0, "climb": 0, "cap": "1750M", "fresh": 0}
+
+
+jobs = [probe(f"v6 {n + 1}", V6[n % 5 :] + V6[: n % 5]) for n in range(15)]
+#: connections that end and come back, and far more users than the server can answer
+jobs += [churn(f"churn {n + 1}", f"{CLEAN}@100000", 200, 0.3) for n in range(2)]
+jobs += [probe(f"overload {n + 1}", [f"{CLEAN}@330000", f"{CLEAN}@200000"]) for n in range(2)]
 HERE = Path(__file__).parent
 ENTRY = HERE.parent / "submissions/python-goroutines-iouring-v5-h0rv"
 #: the files that each word of a build's name uses, so that a build is made again only when one of them changes
@@ -85,6 +91,7 @@ USES = {
     "base": [], "v3": [], "alloc": [], "sym": [], "train": ["pgo_seed.py"], "train2": ["pgo_like.py"],
     "lab": ["patches/rings.patch", "patches/lab.patch", "patches/rings.goroutines.patch", "patches/wal_vfs.h"],
     "btree": ["patches/btree.entry.patch"],
+    "clean": ["library/v6.entry.patch", "library/v6.tonio.patch", "library/v6.goroutines.patch"],
     "later": ["patches/later.goroutines.patch"], "layout": ["patches/layout.goroutines.patch"],
     "frame": ["patches/frame.entry.patch"], "native": ["patches/native.goroutines.patch"], "closing": ["patches/closing.goroutines.patch"],
 }

@@ -24,9 +24,14 @@ if [[ +$name+ == *+gil+* || +$name+ == *+pyv3+* ]]; then
 fi
 # These switches change the function that lab changes as well, so they come first.
 if [[ +$name+ == *+btree+* ]]; then git -C "$dir" apply "$here/patches/btree.entry.patch"; grep -q 'lab_read();' "$dir/btreedb.c"; fi
+if [[ $name == clean ]]; then # v6 as it will be submitted, with its libraries as patches on the public revisions
+    git -C "$dir" apply "$here/library/v6.entry.patch"; grep -q 'NEWEST_FIRST' "$dir/server.py"
+    patched tonio TONIO https://github.com/h0rv/tonio.git ../library/v6.tonio
+    patched goroutines GOROUTINES https://github.com/h0rv/python-goroutines.git ../library/v6.goroutines
+fi
 for word in ${name//+/ }; do
     case $word in
-        base | btree | pyv3 | bolt) ;;
+        base | btree | pyv3 | bolt | clean) ;;
         frame) # btreedb writes the HTTP head in front of the row (needs btree, and quiet for TonIO's side)
             patch -s -p1 -d "$dir" <"$here/patches/frame.entry.patch" ;;
         gil) # The GIL is on, and one thread runs everything. This arm only measures what free threading costs.

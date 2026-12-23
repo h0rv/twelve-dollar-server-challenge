@@ -1690,7 +1690,7 @@ index 0000000..ce242c5
 +    stats = serve(client, idle_timeout=0.2)
 +    assert stats['idle_closed'] == 2 and stats['http_adopted'] == 0
 diff --git a/tests/colored/test_uring_net.py b/tests/colored/test_uring_net.py
-index adf3063..18035dc 100644
+index adf3063..e03841f 100644
 --- a/tests/colored/test_uring_net.py
 +++ b/tests/colored/test_uring_net.py
 @@ -1543,8 +1543,9 @@ def test_direct_spreads_over_rings_lowest_first_and_takes_no_process_descriptors
@@ -1844,17 +1844,7 @@ index adf3063..18035dc 100644
              stats = ring.stats()
              ring.close()
              return stats
-@@ -1754,7 +1871,8 @@ def test_direct_default_table_follows_the_soft_descriptor_limit():
-             resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
- 
-     stats = run(main)
--    assert stats['rings'] == 2 and stats['table_slots'] == 2 * 4096
-+    #: the second ring opens only when connections need it
-+    assert stats['rings'] == 1 and stats['table_slots'] == 4096
- 
- 
- def test_direct_a_connection_on_a_later_ring_wakes_a_sleeping_loop():
-@@ -1781,7 +1899,8 @@ def test_direct_a_connection_on_a_later_ring_wakes_a_sleeping_loop():
+@@ -1781,7 +1898,8 @@ def test_direct_a_connection_on_a_later_ring_wakes_a_sleeping_loop():
          return stats
  
      stats = run(main)
@@ -1864,7 +1854,7 @@ index adf3063..18035dc 100644
  
  
  def test_accept_out_of_descriptors_probes_with_one_accept_and_recovers_when_descriptors_return():
-@@ -1812,3 +1931,160 @@ def test_accept_out_of_descriptors_probes_with_one_accept_and_recovers_when_desc
+@@ -1812,3 +1930,160 @@ def test_accept_out_of_descriptors_probes_with_one_accept_and_recovers_when_desc
      assert starved['accept_errors'] <= 8 + 25
      assert line.strip() == f'ECHOED {n}'
      assert end['rejected'] == 0
