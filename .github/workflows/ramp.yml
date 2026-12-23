@@ -17,9 +17,15 @@ jobs:
       - uses: actions/checkout@v4
       - id: plan
         run: python3 rampcheck/plan.py >>"$GITHUB_OUTPUT"
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq sqlite3 jq curl openssl zstd
-      - run: bash seed/make-seed.sh
-      - run: |
+      - id: kept
+        uses: actions/cache@v4
+        with:
+          path: /tmp/data.tar.zst
+          key: data-${{ hashFiles('seed/**', 'rampcheck/client/**') }}
+      - if: steps.kept.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq sqlite3 jq curl openssl zstd
+          bash seed/make-seed.sh
           mkdir data; cp seed/feed.db seed/tokens.json data/
           (cd rampcheck/client && CGO_ENABLED=0 go build -o "$GITHUB_WORKSPACE/data/load" .)
           # The entry is built on Ubuntu 24.04. The 22.04 machines have Linux 6.8, as the box does, so the server runs there on 24.04's files.
@@ -38,12 +44,20 @@ jobs:
         build: ${{ fromJson(needs.data.outputs.builds) }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - id: kept
+        uses: actions/cache@v4
+        with:
+          path: /tmp/entry-${{ matrix.build }}.tar.zst
+          key: entry-${{ matrix.build }}-${{ hashFiles('rampcheck/build.sh', 'rampcheck/patches/**', 'rampcheck/pgo_*.py', 'submissions/python-goroutines-iouring-v5-h0rv/**') }}
+      - if: steps.kept.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v4
         with: { name: data, path: /tmp }
-      - run: |
+      - if: steps.kept.outputs.cache-hit != 'true'
+        run: |
           sudo tar --zstd -xf /tmp/data.tar.zst -C /srv
           sudo bash rampcheck/build.sh '${{ matrix.build }}'
           sudo tar --zstd -cf '/tmp/entry-${{ matrix.build }}.tar.zst' -C /srv 'entries/${{ matrix.build }}'
+          sudo chmod a+r '/tmp/entry-${{ matrix.build }}.tar.zst'
       - uses: actions/upload-artifact@v4
         with: { name: 'entry-${{ matrix.build }}', path: '/tmp/entry-${{ matrix.build }}.tar.zst', retention-days: 1, compression-level: 0 }
 
@@ -68,4 +82,5 @@ jobs:
           for f in /tmp/in/*.tar.zst; do sudo tar --zstd -xf "$f" -C /srv; done
           sudo chown -R deploy:deploy /srv/entries
           if [ '${{ matrix.job.profile }}' = 1 ]; then sudo apt-get update -qq; sudo apt-get install -y -qq "linux-tools-$(uname -r)" >/dev/null; perf --version; fi
+          if [ '${{ matrix.job.kind }}' = cost ]; then sudo bash rampcheck/cost.sh '${{ matrix.job.order }}'; exit; fi
           sudo bash rampcheck/run.sh '${{ matrix.job.order }}' ${{ matrix.job.users }} ${{ matrix.job.hold }} ${{ matrix.job.target }} 0 ${{ matrix.job.profile }} ${{ matrix.job.climb }} ${{ matrix.job.cap }} ${{ matrix.job.fresh }}

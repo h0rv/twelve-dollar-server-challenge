@@ -26,10 +26,30 @@ def churn(name, order, hold, fresh):
     }
 
 
-#: without the renewal, with two intervals, and with the oldest requests answered first as the published library does
-KINDS = [f"{BEST}+aged", f"{BEST}+aged+renew", f"{BEST}+aged+renew32", f"{BEST}+renew"]
-jobs = [
-    churn(f"churn {n + 1}", ",".join(f"{arm}@100000" for arm in KINDS[n:] + KINDS[:n]), 120, 0.3) for n in range(4)
+AGED = f"{BEST}+aged"
+
+
+def cost(name, *arms):
+    #: the CPU time per request of each arm against the first one, twice on one machine
+    return {"kind": "cost", "name": f"cost {name}", "order": ",".join([AGED, *arms, *arms[::-1], AGED])}
+
+
+def built(words):
+    return AGED.replace("lab:", f"lab+{words}:")
+
+
+pairs = [
+    ("v5", ["lab:v5", f"{BEST}+newest"]),
+    ("batch", [f"{BEST}+aged256", f"{AGED}+wait2".replace("+wait+", "+")]),
+    ("renew", [f"{AGED}+renew32", f"{AGED}+b128"]),
+    ("socket", [f"{AGED}+rcvbuf", f"{AGED}+reno"]),
+    ("write", [f"{AGED}+window", f"{AGED}+ckpt"]),
+    ("sqlite", [f"{AGED}+vfs", f"{AGED}+pcache"]),
+    ("build", [built("v3"), built("alloc")]),
+    ("train", [built("train2"), f"{AGED}+defer"]),
+]
+jobs = [cost(f"{name} {n}", *(arms if n == 1 else arms[::-1])) for name, arms in pairs for n in (1, 2)] + [
+    churn(f"long {n}", f"{AGED}+renew32@150000", 900, 0.2) for n in (1, 2)
 ]
 builds = sorted({"base"} | {arm.split(":")[0] for job in jobs for arm in job["order"].split(",")})
 print("builds=" + json.dumps(builds))
