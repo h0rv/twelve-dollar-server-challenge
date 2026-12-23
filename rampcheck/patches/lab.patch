@@ -1,7 +1,7 @@
-diff --git c/src/uring/api.rs i/src/uring/api.rs
+diff --git c/src/uring/api.rs w/src/uring/api.rs
 index d052528..ddf85ed 100644
 --- c/src/uring/api.rs
-+++ i/src/uring/api.rs
++++ w/src/uring/api.rs
 @@ -240,6 +240,7 @@ impl Uring {
              PyRuntimeError::new_err("the io_uring transport needs the running current-thread runtime; call it from a coroutine")
          })?;
@@ -50,10 +50,10 @@ index d052528..ddf85ed 100644
                      cancel_sent: false,
                  });
              }
-diff --git c/src/uring/driver.rs i/src/uring/driver.rs
-index 94f1a19..e18db2f 100644
+diff --git c/src/uring/driver.rs w/src/uring/driver.rs
+index 94f1a19..76f1dbb 100644
 --- c/src/uring/driver.rs
-+++ i/src/uring/driver.rs
++++ w/src/uring/driver.rs
 @@ -57,7 +57,7 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
              r.arm_mio();
          }
@@ -71,30 +71,29 @@ index 94f1a19..e18db2f 100644
              || overflowed;
          let limit = match (timeout, r.timeout()) {
              (Some(a), Some(b)) => Some(a.min(b)),
-@@ -165,7 +166,22 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
+@@ -165,7 +166,21 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
              drain(py, k, budget);
          }
      }
 +    let cap = inner(|r| r.cfg.lab.cap());
 +    if cap > 0 {
 +        for n in 0..cap {
-+            let Some((cqe, ring, later)) = inner(|r| r.take_ready(n)) else { break };
-+            dispatch(py, cqe, ring);
-+            for cqe in later {
-+                dispatch(py, cqe, ring);
++            let Some((cqe, ring, data, later)) = inner(|r| r.take_ready(n)) else { break };
++            for (cqe, data) in std::iter::once((cqe, data)).chain(later) {
++                recv_done(py, cqe, cqe.user_data as u32, (cqe.user_data >> 32) as u32 & 0xFF_FFFF, ring, data);
 +            }
 +        }
 +        inner(|r| r.rings.iter_mut().for_each(|ring| ring.bufs.publish()));
 +    }
      inner(|r| {
 +        //: waiting requests hold buffers, so more receives would only fail again
-+        if r.ready.len() > 1024 {
++        if r.cfg.lab.age.is_none() && r.ready.len() > 1024 {
 +            return;
 +        }
          let half = r.rings[0].bufs.count() as usize / 2;
          //: bounded so that a burst cannot dry the buffers again
          let take = r.starved.len().min(half);
-@@ -222,6 +238,7 @@ fn enter_others() -> bool {
+@@ -222,6 +237,7 @@ fn enter_others() -> bool {
  /// Take up to `budget` completions of one ring and run their handlers.
  fn drain(py: Python<'_>, ring: usize, budget: usize) {
      let mut handled = 0usize;
@@ -102,17 +101,67 @@ index 94f1a19..e18db2f 100644
      let mut batch = [Cqe {
          user_data: 0,
          res: 0,
-@@ -249,6 +266,9 @@ fn drain(py: Python<'_>, ring: usize, budget: usize) {
+@@ -249,6 +265,9 @@ fn drain(py: Python<'_>, ring: usize, budget: usize) {
          }
          handled += n;
          for cqe in &batch[..n] {
-+            if hold && cqe.user_data >> 56 == T_RECV && inner(|r| r.keep(*cqe, ring)) {
++            if hold && cqe.user_data >> 56 == T_RECV && inner(|r| r.keep(py, *cqe, ring)) {
 +                continue;
 +            }
              dispatch(py, *cqe, ring);
          }
          inner(|r| r.rings[ring].bufs.publish());
-@@ -529,6 +549,7 @@ fn accept_done(py: Python<'_>, cqe: Cqe, li: u32, ring: usize) {
+@@ -266,7 +285,7 @@ fn dispatch(py: Python<'_>, cqe: Cqe, ring: usize) {
+     let slot = cqe.user_data as u32;
+     let gn = (cqe.user_data >> 32) as u32 & 0xFF_FFFF;
+     match op {
+-        T_RECV => recv_done(py, cqe, slot, gn, ring),
++        T_RECV => recv_done(py, cqe, slot, gn, ring, None),
+         T_SEND => send_done(cqe, slot, gn),
+         T_ACCEPT => accept_done(py, cqe, slot, ring),
+         T_CLOSE | T_SHUTDOWN | T_CANCEL => inner(|r| {
+@@ -319,9 +338,9 @@ enum Step {
+     Lost(i32),
+ }
+ 
+-fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32, ring: usize) {
++fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32, ring: usize, data: Option<Py<PyBytes>>) {
+     let more = cqe.flags & CQE_F_MORE != 0;
+-    let bid = (cqe.flags & CQE_F_BUFFER != 0).then_some((cqe.flags >> 16) as u16);
++    let bid = (data.is_none() && cqe.flags & CQE_F_BUFFER != 0).then_some((cqe.flags >> 16) as u16);
+     let res = cqe.res;
+     let step = inner(|r| {
+         r.stats.cq_recv += 1;
+@@ -341,6 +360,9 @@ fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32, ring: usize) {
+         let paused = c.paused;
+         let stream = c.stream;
+         if res > 0 {
++            if data.is_some() {
++                return if live { Step::Data(std::ptr::null(), 0, 0) } else { Step::Skip };
++            }
+             let Some(b) = bid else { return Step::Skip };
+             if live {
+                 return Step::Data(r.rings[ring].bufs.get(b, res as usize), res as usize, b);
+@@ -381,9 +403,15 @@ fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32, ring: usize) {
+     match step {
+         Step::Skip => {}
+         Step::Data(ptr, len, bid) => {
+-            // SAFETY: the kernel filled len bytes and the buffer is not handed back yet.
+-            let bytes = PyBytes::new(py, unsafe { std::slice::from_raw_parts(ptr, len) });
+-            inner(|r| r.rings[ring].bufs.add(bid));
++            let bytes = match data {
++                Some(data) => data.into_bound(py),
++                None => {
++                    // SAFETY: the kernel filled len bytes and the buffer is not handed back yet.
++                    let bytes = PyBytes::new(py, unsafe { std::slice::from_raw_parts(ptr, len) });
++                    inner(|r| r.rings[ring].bufs.add(bid));
++                    bytes
++                }
++            };
+             let delivered = inner(|r| {
+                 let now = r.now;
+                 let idle = r.cfg.idle_timeout.is_some();
+@@ -529,6 +557,7 @@ fn accept_done(py: Python<'_>, cqe: Cqe, li: u32, ring: usize) {
              l.inflight -= 1;
              l.per_ring[ring] = l.per_ring[ring].saturating_sub(1);
              l.cancel_sent = false;
@@ -120,7 +169,7 @@ index 94f1a19..e18db2f 100644
              if r.cfg.direct {
                  r.rings[ring].accepts = r.rings[ring].accepts.saturating_sub(1);
              }
-@@ -562,7 +583,9 @@ fn accept_done(py: Python<'_>, cqe: Cqe, li: u32, ring: usize) {
+@@ -562,7 +591,9 @@ fn accept_done(py: Python<'_>, cqe: Cqe, li: u32, ring: usize) {
                  }
              }
          }
@@ -131,10 +180,10 @@ index 94f1a19..e18db2f 100644
              r.sync_accepts();
          }
          accepted
-diff --git c/src/uring/mod.rs i/src/uring/mod.rs
-index cbcc5a5..5b43659 100644
+diff --git c/src/uring/mod.rs w/src/uring/mod.rs
+index cbcc5a5..25a5ab7 100644
 --- c/src/uring/mod.rs
-+++ i/src/uring/mod.rs
++++ w/src/uring/mod.rs
 @@ -51,7 +51,7 @@ use pyo3::{
  };
  use raw::{
@@ -144,7 +193,7 @@ index cbcc5a5..5b43659 100644
      SQE_IO_LINK, Sqe,
  };
  
-@@ -74,8 +74,46 @@ fn tag(op: u64, gn: u32, slot: u32) -> u64 {
+@@ -74,8 +74,50 @@ fn tag(op: u64, gn: u32, slot: u32) -> u64 {
      op << 56 | (gn as u64 & 0xFF_FFFF) << 32 | slot as u64
  }
  
@@ -161,6 +210,8 @@ index cbcc5a5..5b43659 100644
 +    newest: usize,
 +    //: the same with the oldest first
 +    oldest: usize,
++    //: with newest first, the oldest request gets every fourth answer, but only once it has waited this long
++    age: Option<Duration>,
 +}
 +
 +impl Lab {
@@ -173,6 +224,8 @@ index cbcc5a5..5b43659 100644
 +                "pollfirst" => lab.pollfirst = true,
 +                "newest" => lab.newest = 128,
 +                "newest512" => lab.newest = 512,
++                "aged" => (lab.newest, lab.age) = (128, Some(Duration::from_secs(8))),
++                "aged256" => (lab.newest, lab.age) = (256, Some(Duration::from_secs(8))),
 +                "oldest" => lab.oldest = 128,
 +                _ => {}
 +            }
@@ -191,7 +244,7 @@ index cbcc5a5..5b43659 100644
      multishot: bool,
      max_connections: u32,
      accept_depth: u32,
-@@ -109,6 +147,7 @@ struct RingOptions {
+@@ -109,6 +151,7 @@ struct RingOptions {
      buffer_size: u32,
      //: entries of the fixed-file table, zero without direct descriptors
      table: u32,
@@ -199,7 +252,7 @@ index cbcc5a5..5b43659 100644
  }
  
  #[derive(Default, Clone)]
-@@ -164,6 +203,8 @@ struct Listener {
+@@ -164,6 +207,8 @@ struct Listener {
      inflight: u32,
      //: accept entries in flight on each ring (direct mode only ever uses more than ring 0)
      per_ring: Vec<u32>,
@@ -208,7 +261,7 @@ index cbcc5a5..5b43659 100644
      cancel_sent: bool,
  }
  
-@@ -177,6 +218,11 @@ struct Conn {
+@@ -177,6 +222,11 @@ struct Conn {
      //: kernel entries that have not completed yet
      inflight: u16,
      recv_armed: bool,
@@ -216,11 +269,11 @@ index cbcc5a5..5b43659 100644
 +    seen: bool,
 +    //: a completed receive waits in `Inner::ready`, and later ones of this connection wait here, in order
 +    queued: bool,
-+    later: Vec<Cqe>,
++    later: Vec<(Cqe, Option<Py<PyBytes>>)>,
      cancel_sent: bool,
      paused: bool,
      eof: bool,
-@@ -274,7 +320,7 @@ impl RingState {
+@@ -274,7 +324,7 @@ impl RingState {
              ring.raw
                  .register_files_sparse(o.table)
                  .map_err(|e| io::Error::new(e.kind(), format!("registering a fixed-file table of {} entries: {e}", o.table)))?;
@@ -229,7 +282,7 @@ index cbcc5a5..5b43659 100644
                  // SAFETY: plain eventfd creation, checked below. The ring owns it from here and closes it on drop.
                  ring.efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
                  if ring.efd < 0 {
-@@ -291,6 +337,11 @@ impl RingState {
+@@ -291,6 +341,11 @@ impl RingState {
          let keep = if margin { (self.table / 8).min(1024) } else { 0 };
          self.table.saturating_sub(self.used + self.accepts + keep)
      }
@@ -241,15 +294,15 @@ index cbcc5a5..5b43659 100644
  }
  
  impl Drop for RingState {
-@@ -317,6 +368,7 @@ struct Inner {
+@@ -317,6 +372,7 @@ struct Inner {
      accept_probing: bool,
      ring_retry_at: Option<Instant>,
      starved: Vec<(u32, u32)>,
-+    ready: VecDeque<(Cqe, usize)>,
++    ready: VecDeque<(Cqe, usize, Instant, Option<Py<PyBytes>>)>,
      notes: Vec<(u32, u32, Note)>,
      graveyard: Vec<Py<PyAny>>,
      acceptors: Vec<Acceptor>,
-@@ -456,12 +508,14 @@ impl Inner {
+@@ -456,12 +512,14 @@ impl Inner {
              return;
          }
          c.recv_armed = true;
@@ -265,7 +318,7 @@ index cbcc5a5..5b43659 100644
              fd: c.fd,
              len: if c.stream { c.want } else { 0 },
              user_data: tag(T_RECV, c.gn, slot),
-@@ -724,6 +778,36 @@ impl Inner {
+@@ -724,6 +782,36 @@ impl Inner {
                      }
                      continue;
                  }
@@ -302,7 +355,7 @@ index cbcc5a5..5b43659 100644
                  //: an accept that finds the table full has already taken the connection off the
                  //  listen queue, and the kernel can only reset it. So an accept is armed on a
                  //  ring only while the ring has more free slots than accepts in flight. The
-@@ -808,6 +892,51 @@ impl Inner {
+@@ -808,6 +896,71 @@ impl Inner {
          }
      }
  
@@ -327,37 +380,57 @@ index cbcc5a5..5b43659 100644
 +    }
 +
 +    /// Keep a completed receive for later. False when its connection is gone and it can be handled now.
-+    fn keep(&mut self, cqe: Cqe, ring: usize) -> bool {
++    fn keep(&mut self, py: Python<'_>, cqe: Cqe, ring: usize) -> bool {
 +        let slot = cqe.user_data as u32;
 +        if !self.conn_live(slot, (cqe.user_data >> 32) as u32 & 0xFF_FFFF) {
 +            return false;
 +        }
++        //: a copy, so that the buffer can receive the next request while this one waits
++        let mut data = None;
++        if self.cfg.lab.age.is_some() && cqe.res > 0 && cqe.flags & CQE_F_BUFFER != 0 {
++            let bid = (cqe.flags >> 16) as u16;
++            let len = cqe.res as usize;
++            // SAFETY: the kernel filled len bytes and the buffer is not handed back yet.
++            let bytes = unsafe { std::slice::from_raw_parts(self.rings[ring].bufs.get(bid, len), len) };
++            data = Some(PyBytes::new(py, bytes).unbind());
++            self.rings[ring].bufs.add(bid);
++        }
 +        let c = &mut self.conns[slot as usize];
 +        if c.queued {
-+            c.later.push(cqe);
++            c.later.push((cqe, data));
 +        } else {
 +            c.queued = true;
-+            self.ready.push_back((cqe, ring));
++            self.ready.push_back((cqe, ring, Instant::now(), data));
 +        }
 +        true
 +    }
 +
-+    /// The next receive to answer, with the later ones of the same connection. Every eighth is the oldest one, so none waits forever.
-+    fn take_ready(&mut self, n: usize) -> Option<(Cqe, usize, Vec<Cqe>)> {
-+        let front = self.cfg.lab.newest == 0 || n % 8 == 7;
-+        let (cqe, ring) = if front { self.ready.pop_front()? } else { self.ready.pop_back()? };
-+        let c = &mut self.conns[cqe.user_data as u32 as usize];
++    /// The next receive to answer, with the later ones of the same connection. The oldest one gets a share, so none waits forever.
++    #[allow(clippy::type_complexity)]
++    fn take_ready(&mut self, n: usize) -> Option<(Cqe, usize, Option<Py<PyBytes>>, Vec<(Cqe, Option<Py<PyBytes>>)>)> {
++        let front = match self.cfg.lab.age {
++            _ if self.cfg.lab.newest == 0 => true,
++            Some(age) => n % 4 == 3 && self.ready.front()?.2.elapsed() >= age,
++            None => n % 8 == 7,
++        };
++        let (cqe, ring, _, data) = if front { self.ready.pop_front()? } else { self.ready.pop_back()? };
++        let slot = cqe.user_data as u32;
++        if !self.conn_live(slot, (cqe.user_data >> 32) as u32 & 0xFF_FFFF) {
++            //: the slot may belong to a new connection with receives of its own in the list
++            return Some((cqe, ring, data, Vec::new()));
++        }
++        let c = &mut self.conns[slot as usize];
 +        c.queued = false;
-+        Some((cqe, ring, std::mem::take(&mut c.later)))
++        Some((cqe, ring, data, std::mem::take(&mut c.later)))
 +    }
 +
      fn next_slot(&mut self) -> Option<u32> {
          if self.free.is_empty() {
              //: records are made as connections arrive, so a high limit costs nothing until it is used
-diff --git c/src/uring/raw.rs i/src/uring/raw.rs
+diff --git c/src/uring/raw.rs w/src/uring/raw.rs
 index bfbfe68..341d74e 100644
 --- c/src/uring/raw.rs
-+++ i/src/uring/raw.rs
++++ w/src/uring/raw.rs
 @@ -26,6 +26,8 @@ pub(super) const SQE_BUFFER_SELECT: u8 = 1 << 5;
  
  pub(super) const CQE_F_BUFFER: u32 = 1;
@@ -367,10 +440,10 @@ index bfbfe68..341d74e 100644
  
  const SETUP_CQSIZE: u32 = 1 << 3;
  const SETUP_SUBMIT_ALL: u32 = 1 << 7;
-diff --git c/tonio/colored/net/uring.py i/tonio/colored/net/uring.py
+diff --git c/tonio/colored/net/uring.py w/tonio/colored/net/uring.py
 index 8998a38..fd74778 100644
 --- c/tonio/colored/net/uring.py
-+++ i/tonio/colored/net/uring.py
++++ w/tonio/colored/net/uring.py
 @@ -30,6 +30,7 @@ runtime thread. Writes queue as ring entries and leave together at the end of th
  """
  

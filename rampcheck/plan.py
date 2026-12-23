@@ -11,19 +11,24 @@ BEST = f"lab:{FULL}+thp"
 #  because it stops at the first slow seconds, which the official score forgives when few requests are slow.
 ALL = f"lab+train2:{FULL}+thp+vfs"
 WIDE = f"lab+train2:gc+wait2+{NET}+thp+vfs"
-#: v5 held 230,000 users on the box and failed at 240,000. The right target gives the same result here.
-TARGETS = (95, 97, 99)
-MACHINES = 5
-ORDER = ["lab:v5@230000", "lab:v5@240000"] + [f"{BEST}+newest@{users}" for users in (240000, 250000, 260000, 270000, 280000)]
+def arms(*runs):
+    return [f"{BEST}+{order}@{users}" for users, orders in runs for order in orders.split()]
+
+
+#: (CPU busy in percent, machines, arms)
+GROUPS = [
+    (92, 9, arms((280000, "newest aged aged256"), (290000, "newest aged aged256"), (300000, "aged aged256"))),
+    (97, 6, arms((260000, "newest aged"), (270000, "newest aged aged256"), (280000, "newest aged aged256"))),
+]
 
 jobs = [
     {
         "name": f"fixed target {target} {n}",
-        "order": ",".join(ORDER if n % 2 else ORDER[::-1]),
+        "order": ",".join(order if n % 2 else order[::-1]),
         "users": 240000, "hold": 120, "target": target, "profile": 0, "climb": 0, "cap": "1750M",
     }
-    for target in TARGETS
-    for n in range(1, MACHINES + 1)
+    for target, machines, order in GROUPS
+    for n in range(1, machines + 1)
 ]
 builds = sorted({"base"} | {arm.split(":")[0] for job in jobs for arm in job["order"].split(",")})
 print("builds=" + json.dumps(builds))
