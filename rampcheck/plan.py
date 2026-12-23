@@ -45,11 +45,14 @@ def machines(count, name, *arms, base=None, shape="quick"):
     return [cost(f"{name} {n + 1}", *(arms if n % 2 == 0 else arms[::-1]), base=base, shape=shape) for n in range(count)]
 
 
-BTREE = built("btree")
-SMALL = "btrekey+btnolast+btcopy+btdirect"
+#: every candidate in one build, so that arms differ only in their switches
+ALL = built("btree+later+kernel+kernel2")
+PYTHON = "python+later"
+READS = "btpin+bttail+btcopy+btdirect+btrekey"
+CODE = "hugetext+plaincall+prefetch"
 jobs = [
-    *machines(3, "btree", f"{BTREE}+{SMALL}", f"{BTREE}+{SMALL}+btpin+btfetch+bttail", base=BTREE),
-    *machines(2, "tail", f"{BTREE}+bthold", f"{BTREE}+bttail", base=BTREE),
+    *machines(6, "all", f"{ALL}+{PYTHON}", f"{ALL}+{READS}", f"{ALL}+{CODE}", f"{ALL}+{PYTHON}+{READS}+{CODE}", base=ALL),
+    *machines(2, "connect", f"{AGED}+defer", BEST + "+newest", f"{AGED}+reno"),
 ]
 HERE = Path(__file__).parent
 ENTRY = HERE.parent / "submissions/python-goroutines-iouring-v5-h0rv"
