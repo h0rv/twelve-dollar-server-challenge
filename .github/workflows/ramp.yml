@@ -21,7 +21,9 @@ jobs:
       - run: |
           mkdir data; cp seed/feed.db seed/tokens.json data/
           (cd rampcheck/client && CGO_ENABLED=0 go build -o "$GITHUB_WORKSPACE/data/load" .)
-          tar --zstd -cf /tmp/data.tar.zst data
+          # The entry is built on Ubuntu 24.04. The 22.04 machines have Linux 6.8, as the box does, so the server runs there on 24.04's files.
+          mkdir root; docker export "$(docker create ubuntu:24.04)" | sudo tar -x -C root
+          sudo tar --zstd -cf /tmp/data.tar.zst data root; sudo chmod a+r /tmp/data.tar.zst
       - uses: actions/upload-artifact@v4
         with: { name: data, path: /tmp/data.tar.zst, retention-days: 1, compression-level: 0 }
 
@@ -47,7 +49,7 @@ jobs:
   ramp:
     needs: [data, build]
     if: ${{ !cancelled() && needs.data.result == 'success' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 50
     strategy:
       fail-fast: false

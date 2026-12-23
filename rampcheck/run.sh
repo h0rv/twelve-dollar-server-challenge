@@ -27,6 +27,7 @@ limits=()
 if (( disk )); then
     for side in Read Write; do limits+=("--property=IO${side}BandwidthMax=/srv ${disk}M" "--property=IO${side}IOPSMax=/srv 16000"); done
 fi
+mkdir -p /srv/root/srv /srv/root/home/deploy
 round=0
 if (( climb )); then climb_limit=400000; fi
 all_users=$users
@@ -39,6 +40,7 @@ for item in base:v5 ${order//,/ }; do
     python3 "$here/arm.py" "$changes" "$entry/server.py" "$place/server.py"
     rm -f "$db"{,-wal,-shm}; cp /srv/data/feed.db "$db"; chown -R deploy:deploy /srv/run /srv/arms; sync
     systemd-run --quiet --unit="$unit" --uid=deploy --gid=deploy --property=Type=exec --property=LimitNOFILE=65535 \
+        --property=RootDirectory=/srv/root --property=BindPaths=/srv --property=MountAPIVFS=yes \
         "${limits[@]}" --property=MemoryMax="$cap" --property=MemorySwapMax=0 --property=NetworkNamespacePath=/run/netns/server \
         --property="StandardOutput=truncate:/tmp/server-$round" --property=StandardError=inherit taskset -c 0 \
         env HOME=/home/deploy JWT_SECRET=twelve-dollar-challenge HOST=0.0.0.0 PORT=3000 SQLITE_PATH="$db" OPEN_LIMIT="${climb_limit:-300000}" \
@@ -55,12 +57,8 @@ for item in base:v5 ${order//,/ }; do
     shape=(-paced -n="$users" -warm=60s -duration="${hold}s")
     # A climb adds 4,000 users per second, as the 240,000 user test does, until the server falls behind.
     if (( climb && round > 1 )); then shape=(-paced -n="$climb" -warm="$((climb / 4000))s" -duration=30s -break=500); fi
-    systemd-run --quiet --wait --pipe --expand-environment=no --unit="users-$round" --property=LimitNOFILE=1000000 \
-        --property=NetworkNamespacePath=/run/netns/users unshare -m bash -euc '
-        read -r record </proc/self/cgroup
-        mount --bind "/sys/fs/cgroup${record#0::}" /sys/fs/cgroup
-        export TARGET=10.9.200.1:3000 SOURCE=10.9.0 GOMEMLIMIT=5000MiB
-        exec taskset -c 1-3 /srv/data/load "$@"' _ "${shape[@]}" -seed="$((100 + round))" \
+    systemd-run --quiet --wait --pipe --unit="users-$round" --property=LimitNOFILE=1000000 \
+        --property=NetworkNamespacePath=/run/netns/users unshare -m bash "$here/users.sh" "${shape[@]}" -seed="$((100 + round))" \
         >"/tmp/users-$round" 2>&1 || echo "round $round: the load client stopped early"
     kill "$busy" "$memory" 2>/dev/null || :
     sed "s/^/MEMORY round=$round arm=$item /" "/tmp/memory-$round"
