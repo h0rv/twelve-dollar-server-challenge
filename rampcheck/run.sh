@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Run arms one after another on one CPU through the official load shape: a 60 s ramp and a hold, both counted.
-# sudo bash rampcheck/run.sh ORDER USERS HOLD_S BURN. ORDER is a comma separated list of v5 or bN, where N is cqe_budget.
+# sudo bash rampcheck/run.sh ORDER USERS HOLD_S TARGET DISK_MB PROFILE. ORDER is a comma separated list of v5 or bN, where
+# N is cqe_budget. A first round measures how busy the CPU is without help. The later rounds take enough of the CPU away
+# to make it TARGET percent busy in the hold. DISK_MB limits the disk in MB/s, and 0 means no limit.
 # It expects the built entry in /srv/entry and feed.db, tokens.json and load in /srv/data.
 set -Eeuo pipefail
 trap 'echo "Failed at line $LINENO, status $?"' ERR
 trap 'kill $(jobs -p) 2>/dev/null || :' EXIT
-order=$1 users=$2 hold=$3 burn=$4
+order=$1 users=$2 hold=$3 target=$4 disk=$5 profile=$6 burn=0
 here=$(cd "$(dirname "$0")" && pwd)
-echo "SETTINGS order=$order users=$users hold=$hold burn=$burn kernel=$(uname -r) io_uring_disabled=$(cat /proc/sys/kernel/io_uring_disabled) cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1) threads_per_core=$(lscpu | sed -n 's/^Thread(s) per core: *//p')"
+echo "SETTINGS order=$order users=$users hold=$hold target=$target disk=$disk kernel=$(uname -r) io_uring_disabled=$(cat /proc/sys/kernel/io_uring_disabled) cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1) threads_per_core=$(lscpu | sed -n 's/^Thread(s) per core: *//p')"
 systemctl stop apt-daily.timer apt-daily-upgrade.timer unattended-upgrades docker containerd 2>/dev/null || :
 sysctl -qw kernel.io_uring_disabled=0
 cp /srv/data/tokens.json /tokens.json
@@ -20,8 +22,12 @@ for i in $(seq 1 130); do ip -n users addr add "10.9.0.$i/16" dev u0; done
 ip -n users link set u0 up; ip -n users link set lo up
 ip netns exec server bash -c 'echo 1 >/sys/class/net/s0/queues/rx-0/rps_cpus'
 ip netns exec users bash -c 'echo e >/sys/class/net/u0/queues/rx-0/rps_cpus; echo "1024 65535" >/proc/sys/net/ipv4/ip_local_port_range'
+limits=()
+if (( disk )); then
+    for side in Read Write; do limits+=("--property=IO${side}BandwidthMax=/srv ${disk}M" "--property=IO${side}IOPSMax=/srv 16000"); done
+fi
 round=0
-for arm in ${order//,/ }; do
+for arm in v5 ${order//,/ }; do
     round=$((round + 1)); unit=server-$round; db=/srv/run/feed.db
     mkdir -p "/srv/arms/$arm" /srv/run
     cp /srv/entry/server.py "/srv/arms/$arm/server.py"
@@ -31,13 +37,18 @@ for arm in ${order//,/ }; do
     fi
     rm -f "$db"{,-wal,-shm}; cp /srv/data/feed.db "$db"; chown -R deploy:deploy /srv/run /srv/arms; sync
     systemd-run --quiet --unit="$unit" --uid=deploy --gid=deploy --property=Type=exec --property=LimitNOFILE=65535 \
-        --property=MemoryMax=1750M --property=MemorySwapMax=0 --property=NetworkNamespacePath=/run/netns/server \
+        "${limits[@]}" --property=MemoryMax=1750M --property=MemorySwapMax=0 --property=NetworkNamespacePath=/run/netns/server \
         --property="StandardOutput=truncate:/tmp/server-$round" --property=StandardError=inherit taskset -c 0 \
         env HOME=/home/deploy JWT_SECRET=twelve-dollar-challenge HOST=0.0.0.0 PORT=3000 SQLITE_PATH="$db" \
         PYTHONPATH=/srv/entry /srv/entry/.venv/bin/python -X gil=0 "/srv/arms/$arm/server.py"
     for _ in {1..120}; do ip netns exec users curl -sf --max-time 1 http://10.9.200.1:3000/health >/dev/null && break; sleep 0.5; done
     if (( burn )); then systemd-run --quiet --unit="burn-$round" python3 "$here/burn.py" "$burn"; fi
     python3 "$here/busy.py" >"/tmp/busy-$round" & busy=$!
+    if (( profile && round > 1 )); then
+        for at in 48 85; do
+            (sleep "$at"; taskset -c 1 perf record -q -C 0 -F 1999 -e cpu-clock -o "/tmp/perf-$round-$at" -- sleep 10 >/dev/null 2>&1) &
+        done
+    fi
     systemd-run --quiet --wait --pipe --expand-environment=no --unit="users-$round" --property=LimitNOFILE=1000000 \
         --property=NetworkNamespacePath=/run/netns/users unshare -m bash -euc '
         read -r record </proc/self/cgroup
@@ -52,11 +63,23 @@ for arm in ${order//,/ }; do
     n=$(sed -n 's/.*requests=\([0-9]*\).*/\1/p' <<<"$whole")
     echo "RESULT round=$round arm=$arm burn=$burn us_per_request=$(awk -v u="$used" -v n="${n:-0}" 'BEGIN{printf "%.1f", n ? u / n : 0}') peak_mb=$((peak >> 20)) rings=$(grep -c 'opened ring' "/tmp/server-$round" || :) $whole $(grep -oE 'cores=[0-9.]+' "/tmp/users-$round" || :) $(grep -oE 'lag_p99_us=[0-9]+' "/tmp/users-$round" | tail -1)"
     echo "BUSY round=$round arm=$arm per 2 s: $(sed 's/busy=\([0-9]*\).*/\1/' "/tmp/busy-$round" | tr '\n' ' ')"
+    echo "DISK round=$round arm=$arm $(tr '\n' ' ' <"/sys/fs/cgroup/system.slice/$unit.service/io.stat") $(grep '^full' "/sys/fs/cgroup/system.slice/$unit.service/io.pressure")"
     echo "STEAL round=$round arm=$arm highest: $(sed 's/.*steal=//' "/tmp/busy-$round" | sort -n | tail -1)"
     sed -n "s/^tick s=\([^ ]*\) users=\([^ ]*\) open=[^ ]* rps=\([^ ]*\) errors=\([^ ]*\) p95=\([^ ]*\) p99=\([^ ]*\).*/TICK $round $arm s=\1 users=\2 rps=\3 errors=\4 p95=\5 p99=\6/p" "/tmp/users-$round"
     grep -E 'Traceback|tonio: .*failed' "/tmp/server-$round" || :
     if (( burn )); then systemctl stop "burn-$round" || :; fi
     systemctl stop "$unit" || :
+    if (( round == 1 )); then
+        alone=$(tail -n 14 /tmp/busy-1 | head -n 11 | sed 's/busy=\([0-9]*\).*/\1/' | awk '{s += $1} END {printf "%d", s / NR}')
+        burn=$(( target > alone ? target - alone : 0 ))
+        echo "CALIBRATED alone=$alone target=$target burn=$burn"
+    fi
+    if (( profile && round > 1 )); then
+        for at in 48 85; do
+            echo "PROFILE round=$round from=${at}s"
+            perf report -i "/tmp/perf-$round-$at" --stdio --no-children -s dso,symbol -g none --percent-limit 0.25 2>/dev/null | grep -E '^ +[0-9]' | sed 's/^/PROF /' || :
+        done
+    fi
     sleep 5
 done
 echo DONE
