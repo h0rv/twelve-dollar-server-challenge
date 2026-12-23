@@ -365,6 +365,7 @@ func (c *client) closeSocket() {
 
 func (c *client) request(req string, status int) bool {
 	w := c.w
+	isFeed := req == feed
 	if freshP > 0 && rand.Float64() < freshP {
 		if i := strings.Index(req, "\r\n"); i > 0 {
 			req = req[:i+2] + "Connection: close\r\n" + req[i+2:]
@@ -416,7 +417,7 @@ func (c *client) request(req string, status int) bool {
 		time.Sleep(20 * time.Millisecond)
 		return false
 	}
-	if req == feed {
+	if isFeed {
 		c.postID = parseFeed(res.body, &c.rng)
 	}
 	return true

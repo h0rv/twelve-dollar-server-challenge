@@ -26,12 +26,10 @@ def churn(name, order, hold, fresh):
     }
 
 
+#: without the renewal, with two intervals, and with the oldest requests answered first as the published library does
+KINDS = [f"{BEST}+aged", f"{BEST}+aged+renew", f"{BEST}+aged+renew32", f"{BEST}+renew"]
 jobs = [
-    churn("churn 1", f"{BEST}+aged@100000,{FIXED}@100000", 200, 0.3),
-    churn("churn 2", f"{FIXED}@100000,{BEST}+aged@100000", 200, 0.3),
-    churn("churn 3", f"{FIXED}@100000,{BEST}+aged@100000", 200, 0.3),
-    churn("long 1", f"{FIXED}@150000", 900, 0.2),
-    churn("long 2", f"{FIXED}@150000", 900, 0.2),
+    churn(f"churn {n + 1}", ",".join(f"{arm}@100000" for arm in KINDS[n:] + KINDS[:n]), 120, 0.3) for n in range(4)
 ]
 builds = sorted({"base"} | {arm.split(":")[0] for job in jobs for arm in job["order"].split(",")})
 print("builds=" + json.dumps(builds))
