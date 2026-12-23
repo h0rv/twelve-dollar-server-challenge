@@ -24,25 +24,26 @@ def report(arm: str, cpu: str, users: str) -> None:
         for line in text.splitlines()
         if line.startswith("tick ")
     ]
+
+    def window(some: list[dict[str, float]]) -> tuple[float, float, float, float, float]:
+        """CPU 0 and server microseconds per request, percent busy, percent stolen, and requests per second."""
+        end = some[-1]["at"]
+        #: `at` is in whole seconds and ticks are two seconds apart
+        begin = end - 2 * len(some)
+        a, b = (min(samples, key=lambda s: abs(s[0] - when)) for when in (begin, end))
+        passed = b[0] - a[0]
+        rate = sum(t["rps"] for t in some) / len(some)
+        spent = [(y - x) / passed for x, y in zip(a[1:], b[1:])]
+        return spent[0] / rate, spent[1] / rate, spent[0] / 1e4, spent[2] / 1e4, rate
+
     #: ticks come every two seconds, and the first and last ones of the hold are partly ramp or partly over
-    held = [t for t in ticks if 3 < t["s"] <= 19]
-    end = held[-1]["at"]
-    #: `at` is in whole seconds, so the window is long and the same for every arm
-    begin = end - 2 * len(held)
-    requests = sum(t["rps"] * 2 for t in held)
-
-    def at(when: float) -> list[float]:
-        return min(samples, key=lambda s: abs(s[0] - when))
-
-    a, b = at(begin), at(end)
-    whole = (b[1] - a[1]) / (b[0] - a[0]) * 2 * len(held) / requests
-    server = (b[2] - a[2]) / (b[0] - a[0]) * 2 * len(held) / requests
-    steal = 100 * (b[3] - a[3]) / 1e6 / (b[0] - a[0])
+    held = [t for t in ticks if t["s"] > 3][:-1]
+    hold, ramp = window(held), window([t for t in ticks if t["s"] <= 0.5][1:])
     errors = re.search(r"^WHOLE .*?errors=(\d+)", text, re.M)
-    p99 = max(t["p99"] for t in held)
     print(
-        f"COST arm={arm} us={whole:.3f} server_us={server:.3f} busy={100 * (b[1] - a[1]) / 1e6 / (b[0] - a[0]):.1f}"
-        f" rps={requests / 2 / len(held):.0f} p99_ms={p99:.1f} steal={steal:.1f} errors={errors[1] if errors else '?'}"
+        f"COST arm={arm} us={hold[0]:.3f} server_us={hold[1]:.3f} busy={hold[2]:.1f} rps={hold[4]:.0f}"
+        f" p99_ms={max(t['p99'] for t in held):.1f} steal={hold[3]:.1f} errors={errors[1] if errors else '?'}"
+        f" ramp_us={ramp[0]:.3f} ramp_server_us={ramp[1]:.3f} ramp_rps={ramp[4]:.0f}"
     )
 
 

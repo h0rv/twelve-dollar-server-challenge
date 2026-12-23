@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
 # Measure the CPU time per request of several arms, one after another on one CPU, in about 35 seconds each.
-# sudo bash rampcheck/cost.sh ORDER. ORDER is a comma separated list of arms as in run.sh, usually mirrored (a,b,c,c,b,a), so that
-# a drift of the machine cancels out. 60,000 users that think a quarter as long send as many requests as 240,000 users.
+# sudo bash rampcheck/cost.sh ORDER [SHAPE]. ORDER is a comma separated list of arms as in run.sh, usually mirrored (a,b,c,c,b,a), so that
+# a drift of the machine cancels out. In the quick shape, 60,000 users that think a quarter as long send as many requests as
+# 240,000 users. The full shape has 240,000 users, a 60 s ramp and a 30 s hold. In quickbusy and fullbusy another process takes
+# enough of the CPU to make it 97% busy in the hold.
 # This compares versions. It says nothing about how many users one can hold.
 set -Eeuo pipefail
 trap 'echo "Failed at line $LINENO, status $?"' ERR
 trap 'kill $(jobs -p) 2>/dev/null || :' EXIT
-order=$1 here=$(cd "$(dirname "$0")" && pwd)
-echo "SETTINGS cost order=$order kernel=$(uname -r) cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1)"
+order=$1 shape=${2:-quick} burn=0 here=$(cd "$(dirname "$0")" && pwd)
+case $shape in
+    quick*) load=(-n=60000 -scale=0.25 -warm=8s -duration=20s) ;;
+    full*) load=(-n=240000 -warm=60s -duration=30s) ;;
+esac
+echo "SETTINGS cost shape=$shape order=$order kernel=$(uname -r) cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1)"
 systemctl stop apt-daily.timer apt-daily-upgrade.timer unattended-upgrades docker containerd 2>/dev/null || :
 sysctl -qw kernel.io_uring_disabled=0
 cp /srv/data/tokens.json /tokens.json
@@ -37,12 +43,15 @@ for arm in "${order%%,*}" ${order//,/ }; do
         env HOME=/home/deploy JWT_SECRET=twelve-dollar-challenge HOST=0.0.0.0 PORT=3000 SQLITE_PATH="$db" OPEN_LIMIT=340000 \
         PYTHONPATH="$entry" "${extra[@]}" "$entry/.venv/bin/python" -X gil=0 "$place/server.py"
     for _ in {1..120}; do ip netns exec users curl -sf --max-time 1 http://10.9.200.1:3000/health >/dev/null && break; sleep 0.25; done
+    if (( burn )); then systemd-run --quiet --unit="burn-$round" python3 "$here/burn.py" "$burn"; fi
     taskset -c 1 python3 "$here/cost.py" sample "/sys/fs/cgroup/system.slice/$unit.service/cpu.stat" >"/tmp/cpu-$round" & sampler=$!
     systemd-run --quiet --wait --pipe --unit="users-$round" --property=LimitNOFILE=1000000 \
         --property=NetworkNamespacePath=/run/netns/users unshare -m bash "$here/users.sh" \
-        -paced -n=60000 -scale=0.25 -warm=8s -duration=20s -seed="$((100 + round / 2))" >"/tmp/users-$round" 2>&1 || echo "round $round: the load client stopped early"
+        -paced "${load[@]}" -seed="$((100 + round / 2))" >"/tmp/users-$round" 2>&1 || echo "round $round: the load client stopped early"
     kill "$sampler" 2>/dev/null || :
-    if (( round )); then python3 "$here/cost.py" report "$arm" "/tmp/cpu-$round" "/tmp/users-$round"; fi
+    if (( burn )); then systemctl stop "burn-$round" || :; fi
+    python3 "$here/cost.py" report "$arm" "/tmp/cpu-$round" "/tmp/users-$round" | tee "/tmp/cost-$round" | if (( round )); then cat; else sed "s/^COST/WARM/"; fi
+    if [[ $round == 0 && $shape == *busy ]]; then burn=$(sed -n "s/.* busy=\([0-9]*\).*/\1/p" /tmp/cost-0); burn=$((burn < 97 ? 97 - burn : 0)); echo "BURN $burn"; fi
     grep -E 'Traceback|Error|tonio: .*failed' "/tmp/server-$round" || :
     systemctl stop "$unit" || :
     round=$((round + 1)); sleep 1

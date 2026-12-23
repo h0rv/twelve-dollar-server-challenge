@@ -1,6 +1,8 @@
 """Print the builds and the jobs of this run for ramp.yml. Each job runs its arms in turn on one machine."""
 
+import hashlib
 import json
+from pathlib import Path
 
 #: with the CPU this busy at 240,000 users, v5 fails near 240,000 on most machines, as it did on the box
 AS_ON_THE_BOX = 92
@@ -29,26 +31,41 @@ def churn(name, order, hold, fresh):
 AGED = f"{BEST}+aged"
 
 
-def cost(name, *arms, base=None):
+def cost(name, *arms, base=None, shape="quick"):
     #: the CPU time per request of each arm against the first one, twice on one machine
-    return {"kind": "cost", "name": f"cost {name}", "order": ",".join([base or AGED, *arms, *arms[::-1], base or AGED])}
+    return {"kind": "cost", "name": f"cost {name}", "shape": shape, "order": ",".join([base or AGED, *arms, *arms[::-1], base or AGED])}
 
 
 def built(words):
     return AGED.replace("lab:", f"lab+{words}:")
 
 
-def machines(count, name, *arms, base=None):
+def machines(count, name, *arms, base=None, shape="quick"):
     #: every other machine runs the arms in the opposite order
-    return [cost(f"{name} {n + 1}", *(arms if n % 2 == 0 else arms[::-1]), base=base) for n in range(count)]
+    return [cost(f"{name} {n + 1}", *(arms if n % 2 == 0 else arms[::-1]), base=base, shape=shape) for n in range(count)]
 
 
-KERNEL = built("kernel")
-jobs = [
-    *machines(2, "flush", f"{KERNEL}+flush32", f"{KERNEL}+flush8", base=KERNEL),
-    *machines(2, "cache", f"{KERNEL}+buf1k", f"{KERNEL}+prefetch", base=KERNEL),
-    *machines(2, "both", f"{KERNEL}+buf512", f"{KERNEL}+flush32+buf1k+prefetch", base=KERNEL),
-]
-builds = sorted({"base"} | {arm.split(":")[0] for job in jobs for arm in job["order"].split(",")})
+#: which shape shows what longer tests have shown, that the new version needs less CPU time than v5?
+jobs = [job for shape in ("quick", "quickbusy", "full", "fullbusy") for job in machines(3, shape, "lab:v5", shape=shape)]
+HERE = Path(__file__).parent
+ENTRY = HERE.parent / "submissions/python-goroutines-iouring-v5-h0rv"
+#: the files that each word of a build's name uses, so that a build is made again only when one of them changes
+USES = {
+    "base": [], "v3": [], "alloc": [], "sym": [], "train": ["pgo_seed.py"], "train2": ["pgo_like.py"],
+    "lab": ["patches/rings.patch", "patches/lab.patch", "patches/rings.goroutines.patch", "patches/wal_vfs.h"],
+    "later": ["patches/later.goroutines.patch"], "layout": ["patches/layout.goroutines.patch"],
+}
+
+
+def key(build):
+    files = [HERE / "build.sh", *sorted(path for path in ENTRY.rglob("*") if path.is_file())]
+    files += [HERE / name for word in build.split("+") for name in USES.get(word, [f"patches/{word}.patch"])]
+    return hashlib.sha256(b"".join(hashlib.sha256(path.read_bytes()).digest() for path in files)).hexdigest()[:20]
+
+
+names = {arm.split(":")[0] for job in jobs for arm in job["order"].split(",")}
+if any(job.get("kind") != "cost" for job in jobs):
+    names.add("base")  # run.sh measures the machine with it
+builds = [{"name": name, "key": key(name)} for name in sorted(names)]
 print("builds=" + json.dumps(builds))
 print("jobs=" + json.dumps(jobs))

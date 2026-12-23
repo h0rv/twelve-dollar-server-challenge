@@ -36,6 +36,7 @@ jobs:
 
   build:
     needs: data
+    name: build (${{ matrix.build.name }})
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
@@ -47,19 +48,19 @@ jobs:
       - id: kept
         uses: actions/cache@v4
         with:
-          path: /tmp/entry-${{ matrix.build }}.tar.zst
-          key: entry-${{ matrix.build }}-${{ hashFiles('rampcheck/build.sh', 'rampcheck/patches/**', 'rampcheck/pgo_*.py', 'submissions/python-goroutines-iouring-v5-h0rv/**') }}
+          path: /tmp/entry-${{ matrix.build.name }}.tar.zst
+          key: entry-${{ matrix.build.name }}-${{ matrix.build.key }}
       - if: steps.kept.outputs.cache-hit != 'true'
         uses: actions/download-artifact@v4
         with: { name: data, path: /tmp }
       - if: steps.kept.outputs.cache-hit != 'true'
         run: |
           sudo tar --zstd -xf /tmp/data.tar.zst -C /srv
-          sudo bash rampcheck/build.sh '${{ matrix.build }}'
-          sudo tar --zstd -cf '/tmp/entry-${{ matrix.build }}.tar.zst' -C /srv 'entries/${{ matrix.build }}'
-          sudo chmod a+r '/tmp/entry-${{ matrix.build }}.tar.zst'
+          sudo bash rampcheck/build.sh '${{ matrix.build.name }}'
+          sudo tar --zstd -cf '/tmp/entry-${{ matrix.build.name }}.tar.zst' -C /srv 'entries/${{ matrix.build.name }}'
+          sudo chmod a+r '/tmp/entry-${{ matrix.build.name }}.tar.zst'
       - uses: actions/upload-artifact@v4
-        with: { name: 'entry-${{ matrix.build }}', path: '/tmp/entry-${{ matrix.build }}.tar.zst', retention-days: 1, compression-level: 0 }
+        with: { name: 'entry-${{ matrix.build.name }}', path: '/tmp/entry-${{ matrix.build.name }}.tar.zst', retention-days: 1, compression-level: 0 }
 
   ramp:
     needs: [data, build]
@@ -82,5 +83,5 @@ jobs:
           for f in /tmp/in/*.tar.zst; do sudo tar --zstd -xf "$f" -C /srv; done
           sudo chown -R deploy:deploy /srv/entries
           if [ '${{ matrix.job.profile }}' = 1 ]; then sudo apt-get update -qq; sudo apt-get install -y -qq "linux-tools-$(uname -r)" >/dev/null; perf --version; fi
-          if [ '${{ matrix.job.kind }}' = cost ]; then sudo bash rampcheck/cost.sh '${{ matrix.job.order }}'; exit; fi
+          if [ '${{ matrix.job.kind }}' = cost ]; then sudo bash rampcheck/cost.sh '${{ matrix.job.order }}' '${{ matrix.job.shape }}'; exit; fi
           sudo bash rampcheck/run.sh '${{ matrix.job.order }}' ${{ matrix.job.users }} ${{ matrix.job.hold }} ${{ matrix.job.target }} 0 ${{ matrix.job.profile }} ${{ matrix.job.climb }} ${{ matrix.job.cap }} ${{ matrix.job.fresh }}
