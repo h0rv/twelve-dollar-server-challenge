@@ -30,6 +30,8 @@ for word in ${name//+/ }; do
             cp "$here/patches/wal_vfs.h" "$dir/"
             sed -i -e 's/^static int module_exec(PyObject \*m) {/#include "wal_vfs.h"\n&\n    if (install_extensions()) { PyErr_SetString(PyExc_RuntimeError, "SQLite extensions"); return -1; }/' "$dir/btreedb.c"
             grep -q install_extensions "$dir/btreedb.c" ;;
+        # replies that a batch gives later, and a denser connection object
+        later | layout) patched goroutines GOROUTINES https://github.com/h0rv/python-goroutines.git "$word.goroutines" ;;
         train2) cp "$here/pgo_like.py" "$dir/pgo_train.py" ;;
         sym) env+=(CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_RELEASE_DEBUG=1) ;;
         *) patched tonio TONIO https://github.com/h0rv/tonio.git "$word" ;;

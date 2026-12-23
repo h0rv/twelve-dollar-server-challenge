@@ -38,18 +38,15 @@ def built(words):
     return AGED.replace("lab:", f"lab+{words}:")
 
 
-pairs = [
-    ("v5", ["lab:v5", f"{BEST}+newest"]),
-    ("batch", [f"{BEST}+aged256", f"{AGED}+wait2".replace("+wait+", "+")]),
-    ("renew", [f"{AGED}+renew32", f"{AGED}+b128"]),
-    ("socket", [f"{AGED}+rcvbuf", f"{AGED}+reno"]),
-    ("write", [f"{AGED}+window", f"{AGED}+ckpt"]),
-    ("sqlite", [f"{AGED}+vfs", f"{AGED}+pcache"]),
-    ("build", [built("v3"), built("alloc")]),
-    ("train", [built("train2"), f"{AGED}+defer"]),
-]
-jobs = [cost(f"{name} {n}", *(arms if n == 1 else arms[::-1])) for name, arms in pairs for n in (1, 2)] + [
-    churn(f"long {n}", f"{AGED}+renew32@150000", 900, 0.2) for n in (1, 2)
+def machines(count, name, *arms):
+    #: every other machine runs the arms in the opposite order
+    return [cost(f"{name} {n + 1}", *(arms if n % 2 == 0 else arms[::-1])) for n in range(count)]
+
+
+LATER = built("later")
+jobs = [
+    *machines(3, "python", f"{AGED}+python", f"{LATER}+python+later"),
+    *machines(2, "layout", LATER, built("later+layout")),
 ]
 builds = sorted({"base"} | {arm.split(":")[0] for job in jobs for arm in job["order"].split(",")})
 print("builds=" + json.dumps(builds))

@@ -1,0 +1,210 @@
+diff --git i/src/goroutines/_http.py w/src/goroutines/_http.py
+index 4ee871e..f940d95 100644
+--- i/src/goroutines/_http.py
++++ w/src/goroutines/_http.py
+@@ -93,23 +93,25 @@ class _Connection:
+     connection on one task until it resolves, and bytes that arrive meanwhile wait in buf.
+     """
+ 
++    #: CPython lays slots out by name. These names put what an ordinary request reads first, in the object's
++    #  first cache line, which is cold by the time a connection sends its next request.
+     __slots__ = (
++        "_config",
++        "_plain",
++        "_transport",
+         "buf",
+         "busy",
+-        "config",
+         "drains",
+         "eof",
+         "head",
+         "lost",
+         "paused",
+-        "plain",
+         "stalled",
+-        "transport",
+     )
+ 
+     def __init__(self, config: _Config, transport: Transport) -> None:
+-        self.config = config
+-        self.transport = transport
++        self._config = config
++        self._transport = transport
+         self.buf = b""
+         self.head: Head | None = None
+         self.busy = False
+@@ -119,11 +121,11 @@ class _Connection:
+         self.lost = False
+         self.drains = -1
+         #: true only while no input, parsed head or reply is pending, so a whole request needs no other check
+-        self.plain = True
++        self._plain = True
+ 
+     def data_received(self, data: bytes) -> None:
+-        if self.plain:
+-            config = self.config
++        if self._plain:
++            config = self._config
+             try:
+                 head = config.parser.parse(data)
+             except HeadError:
+@@ -135,28 +137,28 @@ class _Connection:
+                     try:
+                         reply = config.handler(head, b"")
+                     except config.drop:
+-                        return self.transport.abort()
++                        return self._transport.abort()
+                     if isinstance(reply, tuple):
+                         status, payload = reply
+-                        return self.transport.write_http(status, payload, False)
++                        return self._transport.write_http(status, payload, False)
+                     return self._park(reply, False)
+                 self.head = head
+-            self.plain = False
++            self._plain = False
+         if self.drains >= 0:
+             self.drains += 1
+             if self.drains >= _DRAIN_CHUNKS:
+-                self.transport.close()
++                self._transport.close()
+             return
+         buf = self.buf
+         if buf:
+             data = buf + data
+         if self.busy or self.stalled:
+             self.buf = data
+-            if len(data) > self.config.backlog and not self.paused:
++            if len(data) > self._config.backlog and not self.paused:
+                 self.paused = True
+-                self.transport.pause_reading()
++                self._transport.pause_reading()
+             return
+-        config = self.config
++        config = self._config
+         buf = data
+         while buf:
+             head = self.head
+@@ -184,16 +186,16 @@ class _Connection:
+             try:
+                 reply = config.handler(head, body)
+             except config.drop:
+-                return self.transport.abort()
++                return self._transport.abort()
+             if not isinstance(reply, tuple):
+                 self.buf = buf
+                 return self._park(reply, close)
+             status, payload = reply
+-            self.transport.write_http(status, payload, close)
++            self._transport.write_http(status, payload, close)
+             if close:
+                 return self._close(buf)
+         self.buf = buf
+-        self.plain = not buf and self.head is None and not self.stalled
++        self._plain = not buf and self.head is None and not self.stalled
+ 
+     def eof_received(self) -> bool:
+         if self.busy or self.stalled:
+@@ -207,11 +209,11 @@ class _Connection:
+         self.head = None
+ 
+     def pause_writing(self) -> None:
+-        self.plain = False
++        self._plain = False
+         self.stalled = True
+         if not self.paused:
+             self.paused = True
+-            self.transport.pause_reading()
++            self._transport.pause_reading()
+ 
+     def resume_writing(self) -> None:
+         self.stalled = False
+@@ -222,23 +224,23 @@ class _Connection:
+         buf, self.buf = self.buf, b""
+         try:
+             self.data_received(buf)
+-        except self.config.drop:
+-            self.transport.abort()
++        except self._config.drop:
++            self._transport.abort()
+             return
+         except Exception:
+             traceback.print_exc()
+-            self.transport.abort()
++            self._transport.abort()
+             return
+         if self.busy or self.stalled or self.drains >= 0:
+             return
+-        if self.paused and len(self.buf) <= self.config.backlog:
++        if self.paused and len(self.buf) <= self._config.backlog:
+             self.paused = False
+-            self.transport.resume_reading()
++            self._transport.resume_reading()
+         if self.eof:
+-            self.transport.close()
++            self._transport.close()
+ 
+     def _park(self, reply: Awaitable[Reply], close: bool) -> None:
+-        self.plain = False
++        self._plain = False
+         self.busy = True
+         if isinstance(reply, Later):
+             reply._attach(self, close)
+@@ -248,12 +250,12 @@ class _Connection:
+     async def _finish(self, work: Awaitable[Reply], close: bool) -> None:
+         try:
+             reply = await work
+-        except self.config.drop:
+-            self.transport.abort()
++        except self._config.drop:
++            self._transport.abort()
+             return
+         except Exception:
+             traceback.print_exc()
+-            self.transport.abort()
++            self._transport.abort()
+             return
+         self._answer(reply, close)
+ 
+@@ -263,34 +265,34 @@ class _Connection:
+             return
+         try:
+             status, payload = reply
+-            self.transport.write_http(status, payload, close)
++            self._transport.write_http(status, payload, close)
+         except Exception:
+             #: set() may be answering many connections in a row, and one bad reply must not stop the others
+             traceback.print_exc()
+-            self.transport.abort()
++            self._transport.abort()
+             return
+         if close:
+             self._close(self.buf)
+         elif self.buf or self.paused or self.stalled or self.eof:
+             self._run()
+         else:
+-            self.plain = True
++            self._plain = True
+ 
+     def _close(self, buf: bytes) -> None:
+-        self.plain = False
++        self._plain = False
+         self.buf = b""
+         if buf:
+             self.drains = 0
+         else:
+-            self.transport.close()
++            self._transport.close()
+ 
+     def _refuse(self) -> None:
+-        self.plain = False
++        self._plain = False
+         self.buf = b""
+         if self.paused:
+             self.paused = False
+-            self.transport.resume_reading()
+-        self.transport.write(self.config.refusal)
++            self._transport.resume_reading()
++        self._transport.write(self._config.refusal)
+         self.drains = 0
+ 
+ 

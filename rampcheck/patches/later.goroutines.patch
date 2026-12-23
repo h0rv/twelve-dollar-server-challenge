@@ -1,0 +1,226 @@
+diff --git i/src/goroutines/__init__.py w/src/goroutines/__init__.py
+index a1c2192..35623ff 100644
+--- i/src/goroutines/__init__.py
++++ w/src/goroutines/__init__.py
+@@ -4,7 +4,7 @@ import tonio.colored as _tonio
+ 
+ from ._channel import Chan, ChannelClosed
+ from ._groups import ErrGroup, WaitGroup
+-from ._http import serve_http
++from ._http import Later, serve_http
+ from ._net import Connection, serve
+ from ._pool import for_each
+ from ._runtime import Handle, block_on, go, offload, run
+@@ -21,6 +21,7 @@ __all__ = [
+     "Connection",
+     "ErrGroup",
+     "Handle",
++    "Later",
+     "WaitGroup",
+     "batch",
+     "block_on",
+diff --git i/src/goroutines/_http.py w/src/goroutines/_http.py
+index d59385c..4ee871e 100644
+--- i/src/goroutines/_http.py
++++ w/src/goroutines/_http.py
+@@ -1,6 +1,6 @@
+ import sys
+ import traceback
+-from collections.abc import Awaitable, Callable, Sequence
++from collections.abc import Awaitable, Callable, Generator, Sequence
+ from functools import partial
+ from typing import TYPE_CHECKING
+ 
+@@ -25,6 +25,49 @@ _DRAIN_CHUNKS = 8
+ _YIELD_EVERY = 16
+ 
+ 
++class Later:
++    """A reply that a handler promises now and other code gives with set(), on the same thread.
++
++    On backend="uring" set() writes the reply itself, so the request needs no task while it
++    waits. That suits a handler that puts work in a batch and answers the whole batch at once.
++    It can also be awaited, which is how the epoll backend waits for it.
++    """
++
++    __slots__ = ("_close", "_connection", "_event", "_reply")
++
++    def __init__(self) -> None:
++        self._reply: Reply | None = None
++        self._connection: _Connection | None = None
++        self._close = False
++        self._event: t.Event | None = None
++
++    def set(self, reply: Reply) -> None:
++        if self._reply is not None:
++            raise RuntimeError("this reply was already set")
++        self._reply = reply
++        connection = self._connection
++        if connection is not None:
++            self._connection = None
++            connection._answer(reply, self._close)
++        if self._event is not None:
++            self._event.set()
++
++    def _attach(self, connection: _Connection, close: bool) -> None:
++        if self._reply is not None:
++            connection._answer(self._reply, close)
++        else:
++            self._connection = connection
++            self._close = close
++
++    def __await__(self) -> Generator[object, None, Reply]:
++        if self._reply is None:
++            if self._event is None:
++                self._event = t.Event()
++            yield from self._event.wait().__await__()
++        assert self._reply is not None
++        return self._reply
++
++
+ class _Config:
+     __slots__ = ("backlog", "drop", "handler", "parser", "refusal")
+ 
+@@ -96,10 +139,7 @@ class _Connection:
+                     if isinstance(reply, tuple):
+                         status, payload = reply
+                         return self.transport.write_http(status, payload, False)
+-                    self.plain = False
+-                    self.busy = True
+-                    t.spawn.without_tracking(self._finish(reply, False))
+-                    return
++                    return self._park(reply, False)
+                 self.head = head
+             self.plain = False
+         if self.drains >= 0:
+@@ -147,9 +187,7 @@ class _Connection:
+                 return self.transport.abort()
+             if not isinstance(reply, tuple):
+                 self.buf = buf
+-                self.busy = True
+-                t.spawn.without_tracking(self._finish(reply, close))
+-                return
++                return self._park(reply, close)
+             status, payload = reply
+             self.transport.write_http(status, payload, close)
+             if close:
+@@ -199,9 +237,17 @@ class _Connection:
+         if self.eof:
+             self.transport.close()
+ 
++    def _park(self, reply: Awaitable[Reply], close: bool) -> None:
++        self.plain = False
++        self.busy = True
++        if isinstance(reply, Later):
++            reply._attach(self, close)
++        else:
++            t.spawn.without_tracking(self._finish(reply, close))
++
+     async def _finish(self, work: Awaitable[Reply], close: bool) -> None:
+         try:
+-            status, payload = await work
++            reply = await work
+         except self.config.drop:
+             self.transport.abort()
+             return
+@@ -209,14 +255,26 @@ class _Connection:
+             traceback.print_exc()
+             self.transport.abort()
+             return
++        self._answer(reply, close)
++
++    def _answer(self, reply: Reply, close: bool) -> None:
+         self.busy = False
+         if self.lost:
+             return
+-        self.transport.write_http(status, payload, close)
++        try:
++            status, payload = reply
++            self.transport.write_http(status, payload, close)
++        except Exception:
++            #: set() may be answering many connections in a row, and one bad reply must not stop the others
++            traceback.print_exc()
++            self.transport.abort()
++            return
+         if close:
+             self._close(self.buf)
+-            return
+-        self._run()
++        elif self.buf or self.paused or self.stalled or self.eof:
++            self._run()
++        else:
++            self.plain = True
+ 
+     def _close(self, buf: bytes) -> None:
+         self.plain = False
+@@ -392,7 +450,8 @@ async def serve_http(
+     headers, without a trailing CRLF and without Content-Length. The library adds
+     Content-Length, adds Connection: close when the client asked for it or speaks HTTP/1.0,
+     and ends the head. A handler that returns a tuple costs no task and no suspension on
+-    backend="uring". An awaitable runs as one task, and the connection waits for it.
++    backend="uring". An awaitable runs as one task, and the connection waits for it. A Later
++    needs no task: whoever holds it calls set() with the reply.
+     Replies go out in request order. Bytes that arrive meanwhile are buffered, and reading
+     pauses past max_head + max_body.
+ 
+diff --git i/tests/test_serve_http.py w/tests/test_serve_http.py
+index 71e5eab..2f8bb29 100644
+--- i/tests/test_serve_http.py
++++ w/tests/test_serve_http.py
+@@ -219,3 +219,56 @@ def test_a_dropped_exception_closes_without_a_reply(backend: _net.Backend) -> No
+         await t.spawn_blocking(client, port)
+ 
+     run(lambda: serving(backend, body, boom, drop=(ValueError,)))
++
++
++@pytest.mark.parametrize("backend", BACKENDS)
++def test_later_answers_a_batch_in_order_and_survives_a_lost_client(backend: _net.Backend) -> None:
++    waiting: list[tuple[go.Later, bytes]] = []
++
++    def handler(head: Head, body: bytes) -> tuple[bytes, bytes] | go.Later:
++        if not head.path.startswith(b"/later"):
++            return echo(head, body)
++        later = go.Later()
++        if head.path == b"/later/now":
++            later.set((OK, b"now"))
++        else:
++            waiting.append((later, head.path))
++        return later
++
++    async def answer(count: int) -> None:
++        while len(waiting) < count:
++            await t.sleep(0.001)
++        await t.sleep(0.05)
++        batch = waiting[:]
++        waiting.clear()
++        for later, path in batch:
++            later.set((OK, b"late" + path))
++
++    def client(port: int) -> None:
++        gone = connect(port)
++        gone.sendall(b"GET /later/gone HTTP/1.1\r\n\r\n")
++        gone.close()
++        with connect(port) as a, connect(port) as b:
++            a.sendall(
++                b"GET /later/a HTTP/1.1\r\n\r\nPOST /b HTTP/1.1\r\nContent-Length: 3\r\n\r\nxyz"
++                b"GET /later/now HTTP/1.1\r\n\r\nGET /c HTTP/1.1\r\nConnection: close\r\n\r\n"
++            )
++            b.sendall(b"GET /later/b HTTP/1.1\r\n\r\n")
++            rest = read_all(a)
++            assert rest.index(b"late/later/a") < rest.index(b"/b|xyz") < rest.index(b"\r\n\r\nnow") < rest.index(b"/c|")
++            assert read_until(b, b"late/later/b").endswith(b"late/later/b")
++            b.sendall(b"GET /d HTTP/1.1\r\n\r\n")
++            assert read_until(b, b"/d|").endswith(b"/d|")
++
++    async def body(port: int) -> None:
++        t.spawn.without_tracking(answer(3))
++        await t.spawn_blocking(client, port)
++
++    run(lambda: serving(backend, body, handler))
++
++
++def test_later_can_be_set_only_once() -> None:
++    later = go.Later()
++    later.set((OK, b""))
++    with pytest.raises(RuntimeError):
++        later.set((OK, b""))

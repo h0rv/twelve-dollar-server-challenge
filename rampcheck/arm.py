@@ -3,6 +3,8 @@
 import sys
 from pathlib import Path
 
+from python_words import PYTHON_WORDS
+
 CHANGES = {
     "gc": [
         ("import binascii\n", "import binascii\nimport gc\n"),
@@ -22,6 +24,7 @@ CHANGES = {
     "b128": [("            wait_max=WAIT_TIME,\n", "            wait_max=WAIT_TIME,\n            cqe_budget=128,\n")],
 }
 
+CHANGES |= PYTHON_WORDS
 arm, source, target = sys.argv[1:]
 text = Path(source).read_text()
 names = [] if arm == "v5" else ["gc", "wait", "window", "ckpt"] if arm == "all" else arm.split("+")
