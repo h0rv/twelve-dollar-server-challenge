@@ -1,16 +1,18 @@
-"""Print the builds and the jobs of this run for ramp.yml. Each job compares one arm with base:v5 on one machine."""
+"""Print the builds and the jobs of this run for ramp.yml. Each job runs its arms in turn on one machine."""
 
 import json
 
-ARMS = ["v3:v5", "defer:v5", "alloc:v5", "train:v5", "base:lazy", "base:thp", "base:l2"]
-TARGETS = [0, 92]
-PROFILE = ["sym:v5"]
+#: with the CPU this busy at 240,000 users, v5 does what it did on the box: it holds 230,000 and fails 240,000
+AS_ON_THE_BOX = 92
+LADDER = "base:v5@230000,base:v5@240000,base:gc+wait@240000,base:gc+wait@250000,base:gc+wait@260000,base:gc+wait@270000"
+PAIRS = [("base:gc+wait", "base:gc+wait2"), ("base:gc", "base:gc+wait")]
 
-jobs = [
-    {"name": f"{arm} {target}", "order": f"base:v5,{arm},{arm},base:v5", "users": 240000, "hold": 60, "target": target, "profile": 0}
-    for arm in ARMS
-    for target in TARGETS
-] + [{"name": f"profile {arm}", "order": f"{arm},{arm}", "users": 240000, "hold": 60, "target": 0, "profile": 1} for arm in PROFILE]
-builds = sorted({"base"} | {arm.split(":")[0] for arm in ARMS + PROFILE})
+jobs = [{"name": f"ladder {n}", "order": LADDER, "users": 240000, "hold": 60, "target": AS_ON_THE_BOX, "profile": 0} for n in range(1, 6)]
+jobs += [
+    {"name": f"{b} against {a} {target}", "order": f"{a},{b},{b},{a}", "users": 240000, "hold": 60, "target": target, "profile": 0}
+    for a, b in PAIRS
+    for target in (0, AS_ON_THE_BOX)
+]
+builds = sorted({"base"} | {arm.split(":")[0] for job in jobs for arm in job["order"].split(",")})
 print("builds=" + json.dumps(builds))
 print("jobs=" + json.dumps(jobs))

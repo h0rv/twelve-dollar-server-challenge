@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run arms one after another on one CPU through the official load shape: a 60 s ramp and a hold, both counted.
 # sudo bash rampcheck/run.sh ORDER USERS HOLD_S TARGET DISK_MB PROFILE. ORDER is a comma separated list of arms
-# BUILD:CHANGES, where build.sh made BUILD and arm.py lists CHANGES. A first round measures how busy the CPU is without help. The later rounds take enough of the CPU away
+# BUILD:CHANGES, where build.sh made BUILD and arm.py lists CHANGES. An arm can end
+# in @N to run with N users. A first round measures how busy the CPU is without help. The later rounds take enough of the CPU away
 # to make it TARGET percent busy in the hold. DISK_MB limits the disk in MB/s, and 0 means no limit.
 # It expects the built entries in /srv/entries and feed.db, tokens.json and load in /srv/data.
 set -Eeuo pipefail
@@ -27,7 +28,9 @@ if (( disk )); then
     for side in Read Write; do limits+=("--property=IO${side}BandwidthMax=/srv ${disk}M" "--property=IO${side}IOPSMax=/srv 16000"); done
 fi
 round=0
-for arm in base:v5 ${order//,/ }; do
+all_users=$users
+for item in base:v5 ${order//,/ }; do
+    arm=${item%@*} users=$all_users; if [[ $item == *@* ]]; then users=${item#*@}; fi
     entry=/srv/entries/${arm%%:*} changes=${arm#*:} place=/srv/arms/${arm/:/-}
     extra=(); if [[ $changes == *thp* ]]; then extra=(MIMALLOC_ALLOW_LARGE_OS_PAGES=1 GLIBC_TUNABLES=glibc.malloc.hugetlb=1); fi
     round=$((round + 1)); unit=server-$round; db=/srv/run/feed.db
@@ -62,8 +65,8 @@ for arm in base:v5 ${order//,/ }; do
     peak=$(cat "/sys/fs/cgroup/system.slice/$unit.service/memory.peak")
     whole=$(grep '^WHOLE ' "/tmp/users-$round" || echo "COLLAPSED $(grep -m1 '^panic' "/tmp/users-$round" || :)")
     n=$(sed -n 's/.*requests=\([0-9]*\).*/\1/p' <<<"$whole")
-    echo "RESULT round=$round arm=$arm burn=$burn us_per_request=$(awk -v u="$used" -v n="${n:-0}" 'BEGIN{printf "%.1f", n ? u / n : 0}') peak_mb=$((peak >> 20)) rings=$(grep -c 'opened ring' "/tmp/server-$round" || :) $whole $(grep -oE 'cores=[0-9.]+' "/tmp/users-$round" || :) $(grep -oE 'lag_p99_us=[0-9]+' "/tmp/users-$round" | tail -1)"
-    echo "BUSY round=$round arm=$arm per 2 s: $(sed 's/busy=\([0-9]*\).*/\1/' "/tmp/busy-$round" | tr '\n' ' ')"
+    echo "RESULT round=$round arm=$item burn=$burn us_per_request=$(awk -v u="$used" -v n="${n:-0}" 'BEGIN{printf "%.1f", n ? u / n : 0}') peak_mb=$((peak >> 20)) rings=$(grep -c 'opened ring' "/tmp/server-$round" || :) $whole $(grep -oE 'cores=[0-9.]+' "/tmp/users-$round" || :) $(grep -oE 'lag_p99_us=[0-9]+' "/tmp/users-$round" | tail -1)"
+    echo "BUSY round=$round arm=$item per 2 s: $(sed 's/busy=\([0-9]*\).*/\1/' "/tmp/busy-$round" | tr '\n' ' ')"
     echo "DISK round=$round arm=$arm $(tr '\n' ' ' <"/sys/fs/cgroup/system.slice/$unit.service/io.stat") $(grep '^full' "/sys/fs/cgroup/system.slice/$unit.service/io.pressure")"
     echo "STEAL round=$round arm=$arm highest: $(sed 's/.*steal=//' "/tmp/busy-$round" | sort -n | tail -1)"
     sed -n "s/^tick s=\([^ ]*\) users=\([^ ]*\) open=[^ ]* rps=\([^ ]*\) errors=\([^ ]*\) p95=\([^ ]*\) p99=\([^ ]*\).*/TICK $round $arm s=\1 users=\2 rps=\3 errors=\4 p95=\5 p99=\6/p" "/tmp/users-$round"
