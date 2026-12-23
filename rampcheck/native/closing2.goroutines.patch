@@ -1,0 +1,84 @@
+diff --git c/src/goroutines/_http.py i/src/goroutines/_http.py
+index 1281277..e700e15 100644
+--- c/src/goroutines/_http.py
++++ i/src/goroutines/_http.py
+@@ -230,7 +230,7 @@ class _Connection:
+         self.plain = not buf and self.head is None and not self.stalled
+ 
+     def eof_received(self) -> bool:
+-        if self.busy or self.stalled:
++        if (self.busy or self.stalled) and self.drains < 0:
+             self.eof = True
+             return True
+         return False
+@@ -249,8 +249,14 @@ class _Connection:
+ 
+     def resume_writing(self) -> None:
+         self.stalled = False
+-        if not (self.lost or self.busy or self.drains >= 0):
++        if self.lost or self.busy:
++            return
++        if self.drains < 0:
+             self._run()
++        elif self.paused:
++            #: the connection closes when the client's input ends, so that input must be read
++            self.paused = False
++            self.transport.resume_reading()
+ 
+     def _run(self) -> None:
+         buf, self.buf = self.buf, b""
+diff --git c/tests/test_serve_http_native.py i/tests/test_serve_http_native.py
+index bffd356..1ff9c36 100644
+--- c/tests/test_serve_http_native.py
++++ i/tests/test_serve_http_native.py
+@@ -293,6 +293,36 @@ def test_a_slow_reader_of_big_replies_gets_all_of_them(monkeypatch: pytest.Monke
+     assert stats["http_adopted"] == 1
+ 
+ 
++@pytest.mark.parametrize("ends_first", [True, False])
++@pytest.mark.parametrize("last", [b"NOT HTTP\r\n\r\n", get("/a", "Connection: close") + b"more"])
++def test_a_connection_that_ends_behind_a_big_reply_closes(
++    monkeypatch: pytest.MonkeyPatch, last: bytes, ends_first: bool
++) -> None:
++    def client(port: int) -> bytes:
++        with socket.socket() as c:
++            c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
++            c.settimeout(10)
++            c.connect((HOST, port))
++            c.sendall(get("/big") + last)
++            if ends_first:
++                c.shutdown(socket.SHUT_WR)
++            time.sleep(0.1)
++            out = read_until_last_reply(c)
++            if not ends_first:
++                c.shutdown(socket.SHUT_WR)
++            return out + read_all(c)
++
++    replies, _ = both(monkeypatch, client)
++    assert replies.count(b"Connection: close") == 1
++
++
++def read_until_last_reply(c: socket.socket) -> bytes:
++    out = bytearray()
++    while not out.endswith((b"nope", b"GET|/a||-|-")) and (chunk := c.recv(65536)):
++        out += chunk
++    return bytes(out)
++
++
+ def test_idle_clients_are_closed_in_the_same_way(monkeypatch: pytest.MonkeyPatch) -> None:
+     def client(port: int) -> list[bytes]:
+         seen = []
+diff --git c/tests/test_serve_uring.py i/tests/test_serve_uring.py
+index 9631041..374f996 100644
+--- c/tests/test_serve_uring.py
++++ i/tests/test_serve_uring.py
+@@ -189,7 +189,8 @@ def test_reset_while_the_handler_sends_does_not_stop_serve(backend: _net.Backend
+     outcome: list[object] = []
+ 
+     async def handler(conn: go.Connection) -> None:
+-        await conn.recv(10)
++        if not await conn.recv(10):
++            return  # the client that only checks that the server still accepts
+         payload = b"x" * 65536
+         try:
+             for _ in range(20_000):

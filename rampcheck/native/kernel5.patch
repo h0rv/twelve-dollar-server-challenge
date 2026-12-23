@@ -1,0 +1,212 @@
+diff --git c/src/uring/mod.rs i/src/uring/mod.rs
+index a819432..3476d39 100644
+--- c/src/uring/mod.rs
++++ i/src/uring/mod.rs
+@@ -71,6 +71,10 @@ const RETRY_RING_AFTER: Duration = Duration::from_secs(1);
+ const SLOT_CHUNK: u32 = 1024;
+ //: most connections one pass takes from one listener with the lab word `count`
+ const COUNT_MAX: u32 = 128;
++//: a multishot accept can take a whole listen queue in one go, so each one in flight needs this many free
++//  slots, and some more stay free for connections that arrive before its cancellation
++const MULTI_TAKES: u32 = 4096;
++const MULTI_SPARE: u32 = 1024;
+ //: Before Linux 6.10 or so, an entry on a direct descriptor keeps every descriptor closed after it was
+ //  submitted in memory, about 4 KB each, until the entry completes. A multishot receive can last as long as
+ //  its connection, so after this many closes the receives armed before them are cancelled and armed again.
+@@ -424,9 +428,9 @@ impl RingState {
+         self.table.saturating_sub(self.used + self.accepts + keep)
+     }
+ 
+-    /// A multishot accept can take a whole listen queue in one go, so each one in flight needs that many free slots.
++    /// Whether the table has room for the multishot accepts in flight and `more` of them.
+     fn takes_multi(&self, more: u32) -> bool {
+-        self.used + (self.accepts + more) * 4096 + 1024 < self.table
++        self.used + (self.accepts + more) * MULTI_TAKES + MULTI_SPARE < self.table
+     }
+ }
+ 
+@@ -938,10 +942,13 @@ impl Inner {
+         }
+         let depth = self.cfg.accept_depth;
+         let mut any = false;
++        //: a connection without a record can only be reset, so all listeners together take no more than fit
++        let mut left = self.free_records();
+         for l in &mut self.listeners {
+             if l.wanted && !l.closed {
+                 //: without a count, accepts stay armed as usual
+-                l.waiting = raw::waiting_on(l.fd).unwrap_or(depth).min(COUNT_MAX);
++                l.waiting = raw::waiting_on(l.fd).unwrap_or(depth).min(COUNT_MAX).min(l.inflight + left);
++                left -= l.waiting.saturating_sub(l.inflight);
+                 any |= l.waiting > l.inflight;
+             }
+         }
+@@ -954,6 +961,18 @@ impl Inner {
+         any
+     }
+ 
++    /// Connection records that no connection and no single-shot accept in flight needs.
++    fn free_records(&self) -> u32 {
++        let armed: u32 = self.listeners.iter().filter(|l| !l.multi).map(|l| l.inflight).sum();
++        self.cfg.slots.saturating_sub(self.open + armed)
++    }
++
++    /// Whether there are records for the multishot accepts in flight and `more` of them.
++    fn records_for_multi(&self, more: u32) -> bool {
++        let multi = self.listeners.iter().filter(|l| l.multi).count() as u32;
++        (multi + more) * MULTI_TAKES + MULTI_SPARE < self.free_records()
++    }
++
+     fn sync_accepts(&mut self) {
+         let allowed = self.accept_allowed();
+         let depth = self.cfg.accept_depth;
+@@ -993,9 +1012,10 @@ impl Inner {
+                     if self.listeners[i].multi {
+                         continue;
+                     }
+-                    if self.listeners[i].inflight == 0 {
++                    if self.listeners[i].inflight == 0 && self.records_for_multi(1) {
+                         let mut found = (0..self.rings.len()).find(|&k| self.rings[k].takes_multi(1));
+-                        if found.is_none() && self.add_ring() {
++                        //: another ring helps only if an empty table is large enough
++                        if found.is_none() && MULTI_TAKES + MULTI_SPARE < self.cfg.ring.table && self.add_ring() {
+                             found = Some(self.rings.len() - 1);
+                         }
+                         if let Some(k) = found {
+@@ -1103,13 +1123,14 @@ impl Inner {
+         }
+     }
+ 
+-    /// End a multishot accept whose ring is nearly full. Its last completion arms the next one elsewhere.
++    /// End a multishot accept when its ring is nearly full or few records are left. Its last completion
++    /// arms the next one elsewhere, or single accepts.
+     fn move_accept(&mut self, li: u32, ring: usize) {
+-        let l = &mut self.listeners[li as usize];
+-        if !l.multi || l.cancel_sent || self.rings[ring].takes_multi(0) {
++        let l = &self.listeners[li as usize];
++        if !l.multi || l.cancel_sent || self.rings[ring].takes_multi(0) && self.records_for_multi(0) {
+             return;
+         }
+-        l.cancel_sent = true;
++        self.listeners[li as usize].cancel_sent = true;
+         self.push_group(
+             ring,
+             &[Sqe {
+diff --git c/tests/colored/test_uring_net.py i/tests/colored/test_uring_net.py
+index adf3063..b0a6378 100644
+--- c/tests/colored/test_uring_net.py
++++ i/tests/colored/test_uring_net.py
+@@ -1543,8 +1543,9 @@ def test_direct_spreads_over_rings_lowest_first_and_takes_no_process_descriptors
+     base, during, peak, done = run(main)
+     assert peak['rings'] == 3 and peak['table_slots'] == 3 * 64
+     assert peak['open'] == n and peak['table_used'] == n
+-    #: the accepted sockets took no process descriptor: the count only grew by the client ends
+-    assert during == base
++    #: the accepted sockets took no process descriptor: the count only grew by the client ends, and by two for
++    #: each ring opened since, the ring itself and the eventfd that wakes the loop
++    assert during == base + 2 * (peak['rings'] - 1)
+     assert done['table_used'] == 0 and done['rejected'] == 0 and done['callback_errors'] == 0
+     assert done['accepted'] == n and done['closed'] == n
+     assert fds() == before
+@@ -1619,6 +1620,11 @@ def test_direct_full_tables_stop_accepting_and_nobody_is_reset():
+         ring = Uring(direct=True, table_size=16, max_connections=40, headroom=16, accept_depth=8, resume_gap=4)
+         sock, port = await serve_echo(ring, Reply)
+         await t.spawn_blocking(flood, port)
++        #: the last client has closed its end, and the loop may not have seen that yet
++        for _ in range(300):
++            if ring.open_connections() == 0:
++                break
++            await t.sleep(0.01)
+         stats = ring.stats()
+         ring.close()
+         sock.close()
+@@ -1631,6 +1637,71 @@ def test_direct_full_tables_stop_accepting_and_nobody_is_reset():
+     assert stats['peak_open'] <= 40 + 8
+ 
+ 
++@pytest.mark.parametrize('word', ['', 'multi', 'count'])
++def test_direct_a_long_listen_queue_never_takes_more_connections_than_there_are_records(monkeypatch, word):
++    """Every connection waits in the listen queue before the first accept, so accepts can take many at once."""
++    monkeypatch.setenv('TONIO_LAB', word)
++    n = 200
++    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
++
++    def talk(clients):
++        for i, c in enumerate(clients):
++            c.settimeout(20)
++            c.sendall(b'%d' % i)
++            assert recv_exact(c, len(b'%d' % i)) == b'%d' % i
++            c.close()
++
++    async def main():
++        ring = Uring(
++            direct=True, table_size=8192, max_connections=30, headroom=16, accept_depth=8, wait_min=8, wait_max=0.004
++        )
++        sock = listener()
++        clients = [socket.create_connection(sock.getsockname()) for _ in range(n)]
++        ring.serve([sock], Echo)
++        await t.spawn_blocking(talk, clients)
++        for _ in range(300):
++            if ring.open_connections() == 0:
++                break
++            await t.sleep(0.01)
++        stats = ring.stats()
++        ring.close()
++        sock.close()
++        return stats
++
++    resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, 8192), hard))
++    try:
++        stats = run(main)
++    finally:
++        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
++    assert stats['rejected'] == 0 and stats['accept_errors'] == 0 and stats['peak_open'] <= 30 + 16
++    assert stats['accepted'] == n and stats['table_used'] == 0
++
++
++def test_direct_multishot_accept_opens_no_ring_for_a_table_it_cannot_use(monkeypatch):
++    monkeypatch.setenv('TONIO_LAB', 'multi')
++
++    def clients(port):
++        socks = [socket.create_connection((HOST, port)) for _ in range(50)]
++        for i, c in enumerate(socks):
++            c.sendall(b'%d' % i)
++        for i, c in enumerate(socks):
++            assert recv_exact(c, len(b'%d' % i)) == b'%d' % i
++        for c in socks:
++            c.close()
++
++    async def main():
++        ring = Uring(direct=True, table_size=1024, max_connections=14_000, headroom=1024, accept_depth=8)
++        sock, port = await serve_echo(ring, Echo)
++        await t.spawn_blocking(clients, port)
++        stats = ring.stats()
++        ring.close()
++        sock.close()
++        return stats
++
++    stats = run(main)
++    assert stats['rings'] == 1 and stats['accepted'] == 50 and stats['accept_errors'] == 0
++
++
+ def test_direct_slots_are_reused_across_churn_and_close_releases_them():
+     rounds = 600
+ 
+@@ -1746,7 +1817,7 @@ def test_direct_default_table_follows_the_soft_descriptor_limit():
+     async def main():
+         resource.setrlimit(resource.RLIMIT_NOFILE, (4096, hard))
+         try:
+-            ring = Uring(direct=True, max_connections=5000, headroom=64, accept_depth=8)
++            ring = Uring(direct=True, max_connections=5000, headroom=64, accept_depth=8, open_rings=True)
+             stats = ring.stats()
+             ring.close()
+             return stats
+@@ -1781,7 +1852,8 @@ def test_direct_a_connection_on_a_later_ring_wakes_a_sleeping_loop():
+         return stats
+ 
+     stats = run(main)
+-    assert stats['rings'] == 3 and answered and answered[0] < 0.25
++    #: the first ring keeps an eighth of its 64 entries free, so the last of the 70 is on the second one
++    assert stats['rings'] == 2 and answered and answered[0] < 0.25
+ 
+ 
+ def test_accept_out_of_descriptors_probes_with_one_accept_and_recovers_when_descriptors_return():
