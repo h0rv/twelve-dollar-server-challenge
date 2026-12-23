@@ -15,20 +15,21 @@ def arms(*runs):
     return [f"{BEST}+{order}@{users}" for users, orders in runs for order in orders.split()]
 
 
-#: (CPU busy in percent, machines, arms)
-GROUPS = [
-    (92, 9, arms((280000, "newest aged aged256"), (290000, "newest aged aged256"), (300000, "aged aged256"))),
-    (97, 6, arms((260000, "newest aged"), (270000, "newest aged aged256"), (280000, "newest aged aged256"))),
-]
-
+KEEP_GC = BEST.replace("gc+", "")
 jobs = [
+    #: the official final: a 60 s ramp and a 5 minute hold, at the load where v5 is close to failing at 240,000
     {
-        "name": f"fixed target {target} {n}",
-        "order": ",".join(order if n % 2 else order[::-1]),
-        "users": 240000, "hold": 120, "target": target, "profile": 0, "climb": 0, "cap": "1750M",
+        "name": f"final {n}", "order": ",".join(arms((250000, "aged"), (260000, "aged"), (270000, "aged"))),
+        "users": 240000, "hold": 300, "target": 99, "profile": 0, "climb": 0, "cap": "1750M", "fresh": 0,
     }
-    for target, machines, order in GROUPS
-    for n in range(1, machines + 1)
+    for n in range(1, 11)
+] + [
+    #: does memory grow without the garbage collector while every fifth request ends its connection?
+    {
+        "name": f"churn {n}", "order": f"{BEST}+aged@150000,{KEEP_GC}+aged@150000",
+        "users": 240000, "hold": 900, "target": 0, "profile": 0, "climb": 0, "cap": "1750M", "fresh": 0.2,
+    }
+    for n in range(1, 3)
 ]
 builds = sorted({"base"} | {arm.split(":")[0] for job in jobs for arm in job["order"].split(",")})
 print("builds=" + json.dumps(builds))
