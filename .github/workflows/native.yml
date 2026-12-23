@@ -2,12 +2,18 @@ name: native http tests
 on:
   push:
     branches: [bench/ramp]
-    paths: ['rampcheck/patches/**', '.github/workflows/native.yml']
+    paths: ['rampcheck/patches/**', 'rampcheck/native/**', '.github/workflows/native.yml']
 permissions:
   contents: read
 
 jobs:
   tests:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The untouched libraries and the version before this one tell old failures from new ones.
+        name: [untouched, previous, native]
     # Linux 6.8, as on the box
     runs-on: ubuntu-22.04
     timeout-minutes: 30
@@ -19,8 +25,14 @@ jobs:
           set -o pipefail
           git clone -q https://github.com/h0rv/tonio.git tonio && git -C tonio checkout -q c2c55827b27c2a5543df6fd1463ae24fcdd92a5e
           git clone -q https://github.com/h0rv/python-goroutines.git gor && git -C gor checkout -q 662272a79592262bea97389b329cd6d3861709a9
-          for p in rings lab kernel kernel2 kernel3 kernel4; do git -C tonio apply --index "$PWD/ramp/rampcheck/patches/$p.patch"; done
-          for p in rings later native; do git -C gor apply --index "$PWD/ramp/rampcheck/patches/$p.goroutines.patch"; done
+          case ${{ matrix.name }} in
+              untouched) tonio='' gor='' ;;
+              previous) tonio='rings lab kernel kernel2 kernel3' gor='rings later' ;;
+              native) tonio='rings lab kernel kernel2 kernel3 kernel4' gor='rings later native' ;;
+          esac
+          for p in $tonio; do git -C tonio apply --index "$PWD/ramp/rampcheck/patches/$p.patch"; done
+          for p in $gor; do git -C gor apply --index "$PWD/ramp/rampcheck/patches/$p.goroutines.patch"; done
+          if [ ${{ matrix.name }} = native ]; then git -C gor apply --index "$PWD/ramp/rampcheck/native/closing.goroutines.patch"; fi
           curl -LsSf https://astral.sh/uv/install.sh | sh
           export PATH="$HOME/.local/bin:$PATH"
           uv venv -q --managed-python --python 3.15.3t .venv
@@ -37,8 +49,12 @@ jobs:
               (cd "$1" && TONIO_LAB=$2 timeout 600 python -m pytest -q --noconftest "$3" 2>&1 | tail -40) || failed=1
           }
           all=nativehttp,count,multi,noevent,aged,prefetch,plaincall
-          check tonio '' tests/colored/test_uring_http.py
           check tonio '' tests/colored/test_uring_net.py
-          check gor '' tests/test_serve_http_native.py
-          for words in '' nativehttp "$all"; do check gor "$words" tests/test_serve_http.py; check gor "$words" tests/test_serve_uring.py; done
+          list=('')
+          if [ ${{ matrix.name }} = native ]; then
+              check tonio '' tests/colored/test_uring_http.py
+              check gor '' tests/test_serve_http_native.py
+              list=('' nativehttp "$all")
+          fi
+          for words in "${list[@]}"; do check gor "$words" tests/test_serve_http.py; check gor "$words" tests/test_serve_uring.py; done
           exit $failed
