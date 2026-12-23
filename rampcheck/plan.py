@@ -69,13 +69,14 @@ RULES = [f"{AGED6}@300000", f"{ONTIME}@300000", f"{INORDER}@300000", f"{ONTIME}@
 QUIET = ONTIME.replace("+order+", "+order+quiet+frame+") + "+quiet"
 #: the official probe: a 60 s ramp and a 120 s hold. The official v5 passed it at 230,000 and failed it at 240,000.
 ONECALL = f"{DIRECT}+prefetch"
-PROBE = [f"{V5}@230000", f"{V5}@240000", f"{ONECALL}@280000", f"{ONECALL}@290000", f"{ONECALL}@300000"]
+#: the slow replies come at the end of the ramp, while the WAL still grows, so these copy it at other times
+WAL = [f"{ONECALL}{word}@290000" for word in ("", "+ckpt", "+ckptnever", "+restart16k", "+restart256k")]
 jobs = [
     {
-        "name": f"probe {n}", "order": ",".join(PROBE if n % 2 else PROBE[::-1]),
+        "name": f"wal {n + 1}", "order": ",".join(WAL[n % 5 :] + WAL[: n % 5]),
         "users": 240000, "hold": 120, "target": 99, "profile": 0, "climb": 0, "cap": "1750M", "fresh": 0,
     }
-    for n in range(1, 13)
+    for n in range(15)
 ]
 HERE = Path(__file__).parent
 ENTRY = HERE.parent / "submissions/python-goroutines-iouring-v5-h0rv"

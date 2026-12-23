@@ -14,6 +14,10 @@ CHANGES = {
     "wait2": [("WAIT_COMPLETIONS = 128\nWAIT_TIME = 0.002\n", "WAIT_COMPLETIONS = 512\nWAIT_TIME = 0.008\n")],
     "window": [("WRITE_WINDOW = 0.020\n", "WRITE_WINDOW = 0.040\n")],
     "ckpt": [("CHECKPOINT_WRITES = 8192\n", "CHECKPOINT_WRITES = 32768\n")],
+    #: how the WAL is copied: never (to see what copying costs), and with commits pausing for it earlier or later
+    "ckptnever": [("CHECKPOINT_WRITES = 8192\n", "CHECKPOINT_WRITES = 1 << 40\n")],
+    "restart16k": [("RESTART_FRAMES = 65536\n", "RESTART_FRAMES = 16384\n")],
+    "restart256k": [("RESTART_FRAMES = 65536\n", "RESTART_FRAMES = 262144\n")],
     "lazy": [("            wait_max=WAIT_TIME,\n", "            wait_max=WAIT_TIME,\n            lazy_rings=True,\n")],
     "l2": [("            listeners=8,\n", "            listeners=2,\n")],
     "l1": [("            listeners=8,\n", "            listeners=1,\n")],
