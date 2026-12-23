@@ -49,6 +49,14 @@ for item in base:v5 ${order//,/ }; do
     if (( burn )); then systemd-run --quiet --unit="burn-$round" python3 "$here/burn.py" "$burn"; fi
     python3 "$here/busy.py" >"/tmp/busy-$round" & busy=$!
     python3 "$here/memory.py" "/sys/fs/cgroup/system.slice/$unit.service/memory.stat" >"/tmp/memory-$round" & memory=$!
+    kinds=
+    if [[ $fresh != 0 ]]; then
+        # The kinds of kernel memory that take the most, in MB, and the sockets of the server by state.
+        (while sleep 40; do
+            echo "slab $(awk 'NR > 2 {printf "%d %s\n", $3 * $4 / 1048576, $1}' /proc/slabinfo | sort -rn | head -12 | awk '{printf "%s=%d ", $2, $1}')"
+            echo "sockets $(ip netns exec server grep '^TCP:' /proc/net/sockstat)"
+        done) >"/tmp/kinds-$round" 2>&1 & kinds=$!
+    fi
     if (( profile && round > 1 )); then
         for at in 48 85; do
             (sleep "$at"; taskset -c 1 perf record -q -g -C 0 -F 1999 -e cpu-clock -o "/tmp/perf-$round-$at" -- sleep 10 >/dev/null 2>&1) &
@@ -62,7 +70,8 @@ for item in base:v5 ${order//,/ }; do
     systemd-run --quiet --wait --pipe --unit="users-$round" --property=LimitNOFILE=1000000 \
         --property=NetworkNamespacePath=/run/netns/users unshare -m bash "$here/users.sh" "${shape[@]}" -seed="$((100 + round))" \
         >"/tmp/users-$round" 2>&1 || echo "round $round: the load client stopped early"
-    kill "$busy" "$memory" 2>/dev/null || :
+    kill "$busy" "$memory" ${kinds:+"$kinds"} 2>/dev/null || :
+    if [[ $fresh != 0 ]]; then sed "s/^/KERNEL round=$round arm=$item /" "/tmp/kinds-$round"; fi
     sed "s/^/MEMORY round=$round arm=$item /" "/tmp/memory-$round"
     pid=$(systemctl show -p MainPID --value "$unit")
     sed -n "s/^tick s=\([^ ]*\) users=\([^ ]*\) open=[^ ]* rps=\([^ ]*\) errors=\([^ ]*\) p95=\([^ ]*\) p99=\([^ ]*\).* at=\([0-9]*\).*/TICK $round $item s=\1 users=\2 rps=\3 errors=\4 p95=\5 p99=\6 at=\7/p" "/tmp/users-$round"

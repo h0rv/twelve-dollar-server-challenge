@@ -15,19 +15,18 @@ def arms(*runs):
     return [f"{BEST}+{order}@{users}" for users, orders in runs for order in orders.split()]
 
 
-KEEP_GC = BEST.replace("gc+", "")
+#: which change keeps kernel memory after a connection has closed?
+LEAK = ["lab:v5", f"{BEST}+aged", "lab:gc+wait+multi+l2+rings", "lab:gc+wait+pollfirst+noevent+rings", "lab:gc+wait+quickack"]
 jobs = [
-    #: the official final: a 60 s ramp and a 5 minute hold, at the load where v5 is close to failing at 240,000
     {
-        "name": f"final {n}", "order": ",".join(arms((250000, "aged"), (260000, "aged"), (270000, "aged"))),
+        "name": f"final {n}", "order": ",".join(["lab:v5@230000", "lab:v5@240000"] + arms((250000, "aged"))),
         "users": 240000, "hold": 300, "target": 99, "profile": 0, "climb": 0, "cap": "1750M", "fresh": 0,
     }
     for n in range(1, 11)
 ] + [
-    #: does memory grow without the garbage collector while every fifth request ends its connection?
     {
-        "name": f"churn {n}", "order": f"{BEST}+aged@150000,{KEEP_GC}+aged@150000",
-        "users": 240000, "hold": 900, "target": 0, "profile": 0, "climb": 0, "cap": "1750M", "fresh": 0.2,
+        "name": f"churn {n}", "order": ",".join(f"{arm}@100000" for arm in (LEAK if n % 2 else LEAK[::-1])),
+        "users": 240000, "hold": 200, "target": 0, "profile": 0, "climb": 0, "cap": "1750M", "fresh": 0.3,
     }
     for n in range(1, 3)
 ]
