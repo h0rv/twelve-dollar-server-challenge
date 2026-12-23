@@ -1,6 +1,6 @@
-diff --git i/tests/colored/test_uring_net.py w/tests/colored/test_uring_net.py
+diff --git c/tests/colored/test_uring_net.py w/tests/colored/test_uring_net.py
 index adf3063..2257262 100644
---- i/tests/colored/test_uring_net.py
+--- c/tests/colored/test_uring_net.py
 +++ w/tests/colored/test_uring_net.py
 @@ -1543,8 +1543,9 @@ def test_direct_spreads_over_rings_lowest_first_and_takes_no_process_descriptors
      base, during, peak, done = run(main)

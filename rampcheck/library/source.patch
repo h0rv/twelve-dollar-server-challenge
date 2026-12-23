@@ -1,6 +1,6 @@
-diff --git i/src/uring/api.rs w/src/uring/api.rs
-index c254bba..6a58184 100644
---- i/src/uring/api.rs
+diff --git c/src/uring/api.rs w/src/uring/api.rs
+index c254bba..43e9f10 100644
+--- c/src/uring/api.rs
 +++ w/src/uring/api.rs
 @@ -124,16 +124,7 @@ impl Transport {
              c.paused = true;
@@ -25,7 +25,7 @@ index c254bba..6a58184 100644
          defer_taskrun = true, max_connections = 60_000, accept_depth = 64, headroom = 2048, resume_gap = None,
          high_water = 262_144, low_water = 65_536, cqe_budget = 4096, wait_min = 1, wait_max = None, idle_timeout = None,
 -        direct = false, table_size = None, lazy_rings = false
-+        direct = false, table_size = None, lazy_rings = false, renew_after = 16_384
++        direct = false, table_size = None, lazy_rings = false, renew_after = 32_768
      ))]
      fn new(
          py: Python<'_>,
@@ -45,17 +45,18 @@ index c254bba..6a58184 100644
              direct,
              slots,
              max_rings: nrings,
-@@ -322,6 +315,9 @@ impl Uring {
+@@ -322,6 +315,10 @@ impl Uring {
              acceptors: Vec::new(),
              now: Instant::now(),
              sweep_at: idle_timeout.map(|t| Instant::now() + (t / 4).clamp(Duration::from_millis(5), Duration::from_secs(5))),
 +            released: 0,
++            renew_due: 0,
 +            epoch: 0,
 +            renew_at: None,
              stats: Stats::default(),
          });
          inner.arm_mio();
-@@ -454,6 +450,7 @@ fn collect_stats(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+@@ -454,6 +451,7 @@ fn collect_stats(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
          d.set_item("cq_recv", s.cq_recv)?;
          d.set_item("cq_send", s.cq_send)?;
          d.set_item("cq_other", s.cq_other)?;
@@ -63,9 +64,9 @@ index c254bba..6a58184 100644
          d.set_item("accepted", s.accepted)?;
          d.set_item("rejected", s.rejected)?;
          d.set_item("closed", s.closed)?;
-diff --git i/src/uring/driver.rs w/src/uring/driver.rs
+diff --git c/src/uring/driver.rs w/src/uring/driver.rs
 index 94f1a19..613f0aa 100644
---- i/src/uring/driver.rs
+--- c/src/uring/driver.rs
 +++ w/src/uring/driver.rs
 @@ -175,6 +175,7 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
                  r.arm_recv(slot);
@@ -90,21 +91,20 @@ index 94f1a19..613f0aa 100644
                  r.arm_recv(slot);
              }
              r.maybe_free(slot);
-diff --git i/src/uring/mod.rs w/src/uring/mod.rs
-index cbcc5a5..842d565 100644
---- i/src/uring/mod.rs
+diff --git c/src/uring/mod.rs w/src/uring/mod.rs
+index cbcc5a5..71884bd 100644
+--- c/src/uring/mod.rs
 +++ w/src/uring/mod.rs
-@@ -68,6 +68,9 @@ const MAX_RINGS: u32 = 16;
+@@ -68,6 +68,8 @@ const MAX_RINGS: u32 = 16;
  const RETRY_ACCEPT_AFTER: Duration = Duration::from_millis(50);
  const RETRY_RING_AFTER: Duration = Duration::from_secs(1);
  const SLOT_CHUNK: u32 = 1024;
-+//: receives renewed, and connection records looked at, in one pass
-+const RENEW_BATCH: usize = 128;
-+const RENEW_SCAN: usize = 4096;
++//: most receives renewed in one pass
++const RENEW_BATCH: usize = 32;
  
  #[inline]
  fn tag(op: u64, gn: u32, slot: u32) -> u64 {
-@@ -98,6 +101,11 @@ struct Config {
+@@ -98,6 +100,11 @@ struct Config {
      //: rings after the first are entered once per pass, only when they have entries to submit or
      //  deferred work (the kernel flags it), and never make the pass skip its wait
      lazy_rings: bool,
@@ -116,7 +116,7 @@ index cbcc5a5..842d565 100644
      ring: RingOptions,
  }
  
-@@ -136,6 +144,7 @@ struct Stats {
+@@ -136,6 +143,7 @@ struct Stats {
      mio_wakes: u64,
      callback_errors: u64,
      idle_closed: u64,
@@ -124,7 +124,7 @@ index cbcc5a5..842d565 100644
      streams_accepted: u64,
  }
  
-@@ -177,6 +186,8 @@ struct Conn {
+@@ -177,6 +185,8 @@ struct Conn {
      //: kernel entries that have not completed yet
      inflight: u16,
      recv_armed: bool,
@@ -133,12 +133,14 @@ index cbcc5a5..842d565 100644
      cancel_sent: bool,
      paused: bool,
      eof: bool,
-@@ -323,6 +334,12 @@ struct Inner {
+@@ -323,6 +333,14 @@ struct Inner {
      //: the time at the end of the last wait, kept only with an idle timeout
      now: Instant,
      sweep_at: Option<Instant>,
 +    //: direct descriptors closed since the last renewal of receives began
 +    released: u32,
++    //: connection records that the renewal under way may look at now
++    renew_due: usize,
 +    //: counts the renewals
 +    epoch: u32,
 +    //: the next connection record that the renewal under way looks at
@@ -146,7 +148,7 @@ index cbcc5a5..842d565 100644
      stats: Stats,
  }
  
-@@ -456,6 +473,7 @@ impl Inner {
+@@ -456,6 +474,7 @@ impl Inner {
              return;
          }
          c.recv_armed = true;
@@ -154,11 +156,16 @@ index cbcc5a5..842d565 100644
          c.inflight += 1;
          let ring = c.ring as usize;
          let e = Sqe {
-@@ -673,9 +691,55 @@ impl Inner {
+@@ -673,9 +692,62 @@ impl Inner {
      fn release_slot(&mut self, ring: usize) {
          let r = &mut self.rings[ring];
          r.used = r.used.saturating_sub(1);
 +        self.released = self.released.saturating_add(1);
++        if self.renew_at.is_some() {
++            //: The renewal keeps step with the closes, because a burst of it would delay requests. It ends when
++            //  about half of the next `renew_after` closes have happened.
++            self.renew_due += 1 + 2 * self.conns.len() / self.cfg.renew_after as usize;
++        }
          self.sync_accepts();
      }
  
@@ -169,12 +176,13 @@ index cbcc5a5..842d565 100644
 +            Some(at) => at,
 +            None if self.cfg.renew_after > 0 && self.released >= self.cfg.renew_after => {
 +                self.released = 0;
++                self.renew_due = 0;
 +                self.epoch = self.epoch.wrapping_add(1);
 +                0
 +            }
 +            None => return,
 +        };
-+        let end = self.conns.len().min(from + RENEW_SCAN);
++        let end = self.conns.len().min(from + self.renew_due);
 +        let mut at = from;
 +        let mut left = RENEW_BATCH;
 +        while at < end && left > 0 {
@@ -186,6 +194,7 @@ index cbcc5a5..842d565 100644
 +            }
 +            at += 1;
 +        }
++        self.renew_due -= at - from;
 +        self.renew_at = (at < self.conns.len()).then_some(at);
 +    }
 +
@@ -210,15 +219,15 @@ index cbcc5a5..842d565 100644
      /// Ask ring 0 to tell us when ring `k` has deferred work, through the ring's eventfd.
      fn arm_wake(&mut self, k: usize) {
          self.rings[k].wake_armed = true;
-diff --git i/tonio/_tonio.pyi w/tonio/_tonio.pyi
-index 39f76d9..a193c85 100644
---- i/tonio/_tonio.pyi
+diff --git c/tonio/_tonio.pyi w/tonio/_tonio.pyi
+index 39f76d9..1a26825 100644
+--- c/tonio/_tonio.pyi
 +++ w/tonio/_tonio.pyi
 @@ -362,6 +362,7 @@ class Uring:
          direct: bool = False,
          table_size: int | None = None,
          lazy_rings: bool = False,
-+        renew_after: int = 16384,
++        renew_after: int = 32768,
      ): ...
      def serve(self, sockets: Any, factory: Callable[[Transport], Any]) -> UringServer: ...
      def listen(self, sockets: Any) -> UringAcceptor: ...
