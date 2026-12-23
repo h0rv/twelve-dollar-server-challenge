@@ -38,12 +38,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [84, 90, 94]
-        disk: [0, 60]
-        order: ['v5,b128,b128,v5']
+        change: [gc, wait, window, ckpt, all]
+        target: [0, 92]
+        turn: [1, 2]
         profile: [0]
         include:
-          - { target: 0, disk: 0, order: 'v5,v5', profile: 1 }
+          - { change: gc, target: 0, turn: 3, profile: 1 }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -53,4 +53,4 @@ jobs:
           sudo tar --zstd -xf /tmp/box.tar.zst -C /srv
           sudo chown -R deploy:deploy /srv/entry
           if [ '${{ matrix.profile }}' = 1 ]; then sudo apt-get update -qq; sudo apt-get install -y -qq "linux-tools-$(uname -r)" >/dev/null; perf --version; fi
-          sudo bash rampcheck/run.sh '${{ matrix.order }}' 240000 60 ${{ matrix.target }} ${{ matrix.disk }} ${{ matrix.profile }}
+          sudo bash rampcheck/run.sh 'v5,${{ matrix.change }},${{ matrix.change }},v5' 240000 60 ${{ matrix.target }} 0 ${{ matrix.profile }}

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run arms one after another on one CPU through the official load shape: a 60 s ramp and a hold, both counted.
-# sudo bash rampcheck/run.sh ORDER USERS HOLD_S TARGET DISK_MB PROFILE. ORDER is a comma separated list of v5 or bN, where
-# N is cqe_budget. A first round measures how busy the CPU is without help. The later rounds take enough of the CPU away
+# sudo bash rampcheck/run.sh ORDER USERS HOLD_S TARGET DISK_MB PROFILE. ORDER is a comma separated list of arms
+# from arm.py. A first round measures how busy the CPU is without help. The later rounds take enough of the CPU away
 # to make it TARGET percent busy in the hold. DISK_MB limits the disk in MB/s, and 0 means no limit.
 # It expects the built entry in /srv/entry and feed.db, tokens.json and load in /srv/data.
 set -Eeuo pipefail
@@ -30,11 +30,7 @@ round=0
 for arm in v5 ${order//,/ }; do
     round=$((round + 1)); unit=server-$round; db=/srv/run/feed.db
     mkdir -p "/srv/arms/$arm" /srv/run
-    cp /srv/entry/server.py "/srv/arms/$arm/server.py"
-    if [[ $arm == b* ]]; then
-        sed -i "s/^            wait_max=WAIT_TIME,\$/&\n            cqe_budget=${arm#b},/" "/srv/arms/$arm/server.py"
-        grep -q "cqe_budget=${arm#b}," "/srv/arms/$arm/server.py"
-    fi
+    python3 "$here/arm.py" "$arm" /srv/entry/server.py "/srv/arms/$arm/server.py"
     rm -f "$db"{,-wal,-shm}; cp /srv/data/feed.db "$db"; chown -R deploy:deploy /srv/run /srv/arms; sync
     systemd-run --quiet --unit="$unit" --uid=deploy --gid=deploy --property=Type=exec --property=LimitNOFILE=65535 \
         "${limits[@]}" --property=MemoryMax=1750M --property=MemorySwapMax=0 --property=NetworkNamespacePath=/run/netns/server \
@@ -77,7 +73,9 @@ for arm in v5 ${order//,/ }; do
     if (( profile && round > 1 )); then
         for at in 48 85; do
             echo "PROFILE round=$round from=${at}s"
-            perf report -i "/tmp/perf-$round-$at" --stdio --no-children -s dso,symbol -g none --percent-limit 0.25 2>/dev/null | grep -E '^ +[0-9]' | sed 's/^/PROF /' || :
+for keys in comm,dso dso,symbol; do
+                perf report -i "/tmp/perf-$round-$at" --stdio --no-children -s "$keys" -g none --percent-limit 0.05 2>/dev/null | grep -E '^ +[0-9]' | sed -E "s/^ +/PROF $keys /; s/ +/ /g" || :
+            done
         done
     fi
     sleep 5
