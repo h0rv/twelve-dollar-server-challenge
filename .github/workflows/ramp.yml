@@ -50,7 +50,7 @@ jobs:
     needs: [data, build]
     if: ${{ !cancelled() && needs.data.result == 'success' }}
     runs-on: ubuntu-22.04
-    timeout-minutes: 50
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
