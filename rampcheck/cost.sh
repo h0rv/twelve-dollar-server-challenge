@@ -10,8 +10,8 @@ trap 'echo "Failed at line $LINENO, status $?"' ERR
 trap 'kill $(jobs -p) 2>/dev/null || :' EXIT
 order=$1 shape=${2:-quick} burn=0 here=$(cd "$(dirname "$0")" && pwd)
 case $shape in
-    quick*) load=(-n=60000 -scale=0.25 -warm=8s -duration=20s) ;;
-    full*) load=(-n=240000 -warm=60s -duration=30s) ;;
+    quick*) hold=20 load=(-n=60000 -scale=0.25 -warm=8s) ;;
+    full*) hold=30 load=(-n=240000 -warm=60s) ;;
 esac
 echo "SETTINGS cost shape=$shape order=$order kernel=$(uname -r) cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1)"
 systemctl stop apt-daily.timer apt-daily-upgrade.timer unattended-upgrades docker containerd 2>/dev/null || :
@@ -55,10 +55,10 @@ for arm in "${order%%,*}" ${order//,/ }; do
     taskset -c 1 python3 "$here/cost.py" sample "/sys/fs/cgroup/system.slice/$unit.service/cpu.stat" >"/tmp/cpu-$round" & sampler=$!
     systemd-run --quiet --wait --pipe --unit="users-$round" --property=LimitNOFILE=1000000 \
         --property=NetworkNamespacePath=/run/netns/users unshare -m bash "$here/users.sh" \
-        -paced "${load[@]}" -seed="$((100 + round / 2))" >"/tmp/users-$round" 2>&1 || echo "round $round: the load client stopped early"
+        -paced "${load[@]}" -duration="${hold}s" -seed="$((100 + round / 2))" >"/tmp/users-$round" 2>&1 || echo "round $round: the load client stopped early"
     kill "$sampler" 2>/dev/null || :
     if (( burn )); then systemctl stop "burn-$round" || :; fi
-    python3 "$here/cost.py" report "$arm" "/tmp/cpu-$round" "/tmp/users-$round" | tee "/tmp/cost-$round" | if (( round )); then cat; else sed "s/^COST/WARM/"; fi
+    python3 "$here/cost.py" report "$arm" "$hold" "/tmp/cpu-$round" "/tmp/users-$round" | tee "/tmp/cost-$round" | if (( round )); then cat; else sed "s/^COST/WARM/"; fi
     if [[ $round == 0 && $shape == *busy ]]; then burn=$(sed -n "s/.* busy=\([0-9]*\).*/\1/p" /tmp/cost-0); burn=$((burn < 97 ? 97 - burn : 0)); echo "BURN $burn"; fi
     grep -E 'Traceback|Error|tonio: .*failed|hugetext' "/tmp/server-$round" || :
     systemctl stop "$unit" || :

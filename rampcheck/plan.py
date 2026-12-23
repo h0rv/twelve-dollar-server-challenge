@@ -61,7 +61,14 @@ NATIVE = f"{OFF}+nativehttp"
 DIRECT = NATIVE.replace("+native:", "+kernel5+native+closing:")
 #: the same server on other builds of CPython 3.15.3. The ones with the GIL only measure what free threading costs.
 PYV3, OWN, GIL = (DIRECT.replace("+closing:", f"+closing+{words}:") for words in ("pyv3", "own+bolt", "gil"))
-jobs = machines(6, "python", PYV3, OWN, f"{GIL}+mimalloc", f"{GIL}+mimalloc+jit", base=DIRECT, shape="full")
+jobs = machines(6, "python", PYV3, OWN, f"{GIL}+mimalloc", f"{GIL}+mimalloc+jit", base=DIRECT, shape="full") + [
+    #: the version before and this one at the same number of users, on the same machine
+    {
+        "name": f"final {n}", "order": f"{DIRECT}+prefetch@290000,{LEAN}+prefetch@300000,{DIRECT}+prefetch@300000,{DIRECT}+prefetch@310000",
+        "users": 240000, "hold": 300, "target": 99, "profile": 0, "climb": 0, "cap": "1750M", "fresh": 0,
+    }
+    for n in range(1, 9)
+]
 HERE = Path(__file__).parent
 ENTRY = HERE.parent / "submissions/python-goroutines-iouring-v5-h0rv"
 #: the files that each word of a build's name uses, so that a build is made again only when one of them changes

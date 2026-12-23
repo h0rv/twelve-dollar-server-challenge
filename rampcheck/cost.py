@@ -16,7 +16,7 @@ def sample(stat: str) -> None:
         time.sleep(0.25)
 
 
-def report(arm: str, cpu: str, users: str) -> None:
+def report(arm: str, seconds: str, cpu: str, users: str) -> None:
     samples = [[float(x) for x in line.split()] for line in Path(cpu).read_text().splitlines() if line.count(" ") == 3]
     text = Path(users).read_text()
     ticks = [
@@ -36,8 +36,9 @@ def report(arm: str, cpu: str, users: str) -> None:
         spent = [(y - x) / passed for x, y in zip(a[1:], b[1:])]
         return spent[0] / rate, spent[1] / rate, spent[0] / 1e4, spent[2] / 1e4, rate
 
-    #: ticks come every two seconds, and the first and last ones of the hold are partly ramp or partly over
-    held = [t for t in ticks if t["s"] > 3][:-1]
+    #: ticks come every two seconds, and the first ones of the hold are partly ramp. After the hold the client waits for late
+    #  replies and then closes every connection, which keeps the server busy without requests.
+    held = [t for t in ticks if 3 < t["s"] <= float(seconds)]
     hold, ramp = window(held), window([t for t in ticks if t["s"] <= 0.5][1:])
     errors = re.search(r"^WHOLE .*?errors=(\d+)", text, re.M)
     print(
