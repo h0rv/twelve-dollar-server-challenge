@@ -51,10 +51,9 @@ PYTHON = "python+later"
 READS = "btpin+bttail+btcopy+btdirect+btrekey"
 CODE = "hugetext+plaincall+prefetch"
 #: the full shape showed the same gap between v5 and the new version on every machine, in the ramp and in the hold
-jobs = [
-    *machines(4, "total", f"{ALL}+{PYTHON}+{READS}+{CODE}", ALL.split(":")[0] + ":v5", base=ALL, shape="full"),
-    *machines(4, "parts", f"{ALL}+{PYTHON}", f"{ALL}+{READS}", f"{ALL}+plaincall", base=ALL, shape="full"),
-]
+CONNECT = built("kernel+kernel2+kernel3")
+NOPOLL = CONNECT.replace("+pollfirst", "")
+jobs = machines(4, "accept", NOPOLL, f"{NOPOLL}+count", f"{NOPOLL}+count+late+classcall", base=CONNECT, shape="full")
 HERE = Path(__file__).parent
 ENTRY = HERE.parent / "submissions/python-goroutines-iouring-v5-h0rv"
 #: the files that each word of a build's name uses, so that a build is made again only when one of them changes

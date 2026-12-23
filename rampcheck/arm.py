@@ -20,7 +20,7 @@ CHANGES = {
     "vfs": [('os.environ["SQLITE_PATH"], "unix-excl")', 'os.environ["SQLITE_PATH"], "wal-batch")')],
     "rings": [("            wait_max=WAIT_TIME,\n", "            wait_max=WAIT_TIME,\n            open_rings=True,\n")],
     #: the environment that run.sh sets turns these on, and the ones after thp need the lab build
-    **dict.fromkeys(["thp", "multi", "renew", "renew32", "noevent", "pollfirst", "newest", "newest512", "aged", "aged256", "oldest", "quickack", "defer", "rcvbuf", "reno", "pcache", "buf1k", "buf512", "flush32", "flush8", "prefetch", "hugetext", "plaincall", "btrekey", "bthold", "btnolast", "btcopy", "btdirect", "bttail", "btwalk", "btpin", "btfetch"], []),
+    **dict.fromkeys(["thp", "multi", "renew", "renew32", "noevent", "pollfirst", "newest", "newest512", "aged", "aged256", "oldest", "quickack", "defer", "rcvbuf", "reno", "pcache", "buf1k", "buf512", "flush32", "flush8", "prefetch", "hugetext", "plaincall", "count", "late", "classcall", "btrekey", "bthold", "btnolast", "btcopy", "btdirect", "bttail", "btwalk", "btpin", "btfetch"], []),
     "b128": [("            wait_max=WAIT_TIME,\n", "            wait_max=WAIT_TIME,\n            cqe_budget=128,\n")],
 }
 

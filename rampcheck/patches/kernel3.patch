@@ -1,0 +1,304 @@
+diff --git c/src/uring/api.rs w/src/uring/api.rs
+index e2a754e..7570006 100644
+--- c/src/uring/api.rs
++++ w/src/uring/api.rs
+@@ -231,7 +231,9 @@ impl Uring {
+             PyRuntimeError::new_err("the io_uring transport needs the running current-thread runtime; call it from a coroutine")
+         })?;
+         let slots = max_connections + headroom;
+-        let lab = Lab::read();
++        let mut lab = Lab::read();
++        //: only a wait with a time limit finds connections that nothing announces
++        lab.count &= wait_min > 1 && wait_max.is_some();
+         if lab.hugetext {
+             hugetext::run();
+         }
+@@ -329,6 +331,7 @@ impl Uring {
+             renew_due: 0,
+             epoch: 0,
+             renew_at: None,
++            class: None,
+             stats: Stats::default(),
+         });
+         inner.arm_mio();
+@@ -354,6 +357,7 @@ impl Uring {
+                 per_ring: Vec::new(),
+                 multi: false,
+                 cancel_sent: false,
++                waiting: 0,
+             });
+         }
+         with(|r| {
+@@ -414,6 +418,7 @@ impl Uring {
+                     per_ring: vec![0; r.rings.len()],
+                     multi: false,
+                     cancel_sent: false,
++                    waiting: 0,
+                 });
+             }
+             r.sync_accepts();
+diff --git c/src/uring/driver.rs w/src/uring/driver.rs
+index ca122de..589cbe3 100644
+--- c/src/uring/driver.rs
++++ w/src/uring/driver.rs
+@@ -174,6 +174,12 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
+             r.sweep_idle();
+         }
+     });
++    //: these accepts finish inside the submit, so the drains below already see the connections
++    if inner(|r| r.cfg.lab.count && r.accept_waiting()) {
++        for k in 0..inner(|r| r.rings.len()) {
++            flush(k, 1);
++        }
++    }
+     let budget = inner(|r| r.cfg.cqe_budget);
+     drain(py, 0, budget);
+     if lazy {
+@@ -494,6 +500,15 @@ fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32, ring: usize, data: Op
+             if delivered {
+                 return finish_recv(slot, gn, more, res);
+             }
++            let factory = inner(|r| {
++                let c = &mut r.conns[slot as usize];
++                if std::mem::take(&mut c.late) { c.data_fn.take() } else { None }
++            });
++            if let Some(factory) = factory
++                && !(attach(py, &factory, slot, gn) && inner(|r| !r.conns[slot as usize].closing))
++            {
++                return finish_recv(slot, gn, more, res);
++            }
+             let f = inner(|r| {
+                 let c = &r.conns[slot as usize];
+                 let proto = c.proto.as_ref().filter(|_| c.plain).map(|p| p.clone_ref(py));
+@@ -660,7 +675,7 @@ fn accept_done(py: Python<'_>, cqe: Cqe, li: u32, ring: usize) {
+         }
+         if more {
+             r.move_accept(li, ring);
+-        } else {
++        } else if !r.cfg.lab.count {
+             r.sync_accepts();
+         }
+         accepted
+@@ -722,34 +737,66 @@ fn new_connection(py: Python<'_>, li: u32, fd: RawFd, ring: usize) {
+         Target::Proto(f) => f,
+         Target::Stream(a) => return new_stream(py, a, slot, gn),
+     };
++    if inner(|r| r.cfg.lab.late) {
++        inner(|r| {
++            let c = &mut r.conns[slot as usize];
++            c.late = true;
++            c.data_fn = Some(factory);
++            r.arm_recv(slot);
++        });
++    } else if attach(py, &factory, slot, gn) {
++        inner(|r| r.arm_recv(slot));
++    }
++}
++
++/// Make the transport and the protocol of a connection. On failure the connection is closed.
++fn attach(py: Python<'_>, factory: &Py<PyAny>, slot: u32, gn: u32) -> bool {
+     let transport = match Py::new(py, Transport { slot, gn }) {
+         Ok(t) => t,
+         Err(err) => {
+             report(py, err);
+             abandon(slot);
+-            return;
++            return false;
+         }
+     };
+-    let plaincall = inner(|r| r.cfg.lab.plaincall);
++    let (plaincall, classcall) = inner(|r| (r.cfg.lab.plaincall, r.cfg.lab.classcall));
+     let proto = (|| {
+         let proto = factory.bind(py).call1((&transport,))?;
++        if classcall {
++            let class = proto.get_type();
++            let known = inner(|r| r.class.as_ref().filter(|(c, _)| class.is(c)).map(|(_, f)| f.clone_ref(py)));
++            if let Some(f) = known {
++                return Ok((proto.unbind(), f, true));
++            }
++        }
+         let data_fn = proto.getattr("data_received")?;
+         let plain = if plaincall { plain_function(&data_fn, &proto) } else { None };
+         let is_plain = plain.is_some();
++        //: an object with attributes of its own may have its own `data_received`
++        if let Some(f) = plain.as_ref().filter(|_| classcall)
++            && !proto.hasattr("__dict__")?
++        {
++            let class = (proto.get_type().into_any().unbind(), f.clone_ref(py));
++            let old = inner(|r| r.class.replace(class));
++            drop(old);
++        }
+         Ok::<_, PyErr>((proto.unbind(), plain.unwrap_or_else(|| data_fn.unbind()), is_plain))
+     })();
+     match proto {
+-        Ok((proto, data_fn, plain)) => inner(|r| {
+-            let c = &mut r.conns[slot as usize];
+-            c.proto = Some(proto);
+-            c.data_fn = Some(data_fn);
+-            c.plain = plain;
+-            c.transport = Some(transport);
+-            r.arm_recv(slot);
+-        }),
++        Ok((proto, data_fn, plain)) => {
++            inner(|r| {
++                let c = &mut r.conns[slot as usize];
++                c.proto = Some(proto);
++                c.data_fn = Some(data_fn);
++                c.plain = plain;
++                c.transport = Some(transport);
++            });
++            true
++        }
+         Err(err) => {
+             report(py, err);
+             abandon(slot);
++            false
+         }
+     }
+ }
+diff --git c/src/uring/mod.rs w/src/uring/mod.rs
+index 9c10903..4af45ea 100644
+--- c/src/uring/mod.rs
++++ w/src/uring/mod.rs
+@@ -68,6 +68,8 @@ const MAX_RINGS: u32 = 16;
+ const RETRY_ACCEPT_AFTER: Duration = Duration::from_millis(50);
+ const RETRY_RING_AFTER: Duration = Duration::from_secs(1);
+ const SLOT_CHUNK: u32 = 1024;
++//: most connections one pass takes from one listener with the lab word `count`
++const COUNT_MAX: u32 = 128;
+ //: Before Linux 6.10 or so, an entry on a direct descriptor keeps every descriptor closed after it was
+ //  submitted in memory, about 4 KB each, until the entry completes. A multishot receive can last as long as
+ //  its connection, so after this many closes the receives armed before them are cancelled and armed again.
+@@ -120,6 +122,13 @@ struct Lab {
+     hugetext: bool,
+     //: keep the function behind `data_received` instead of a bound method for every connection
+     plaincall: bool,
++    //: the same, and look the function up once for all connections of one class
++    classcall: bool,
++    //: arm accepts only for connections that already wait, because an accept that finds none costs
++    //  the kernel a socket and a file that it frees again
++    count: bool,
++    //: make the protocol of a connection when its first bytes arrive
++    late: bool,
+ }
+ 
+ impl Lab {
+@@ -144,6 +153,9 @@ impl Lab {
+                 "prefetch" => lab.prefetch = true,
+                 "hugetext" => lab.hugetext = true,
+                 "plaincall" => lab.plaincall = true,
++                "classcall" => (lab.plaincall, lab.classcall) = (true, true),
++                "count" => lab.count = true,
++                "late" => lab.late = true,
+                 _ => {}
+             }
+         }
+@@ -252,6 +264,8 @@ struct Listener {
+     //: the accept in flight is a multishot one
+     multi: bool,
+     cancel_sent: bool,
++    //: with the lab word `count`, connections to accept now. Zero outside `accept_waiting`.
++    waiting: u32,
+ }
+ 
+ #[derive(Default)]
+@@ -290,6 +304,8 @@ struct Conn {
+     data_fn: Option<Py<PyAny>>,
+     //: `data_fn` is a plain function that takes `proto` as its first argument
+     plain: bool,
++    //: no protocol yet, and `data_fn` holds the factory
++    late: bool,
+     transport: Option<Py<Transport>>,
+     //: stream mode: a coroutine reads and writes, nothing is called back
+     stream: bool,
+@@ -433,6 +449,8 @@ struct Inner {
+     epoch: u32,
+     //: the next connection record that the renewal under way looks at
+     renew_at: Option<usize>,
++    //: the class of the last protocol and its `data_received`, with the lab word `classcall`
++    class: Option<(Py<PyAny>, Py<PyAny>)>,
+     stats: Stats,
+ }
+ 
+@@ -881,6 +899,29 @@ impl Inner {
+         !self.accept_paused && self.accept_retry_at.is_none()
+     }
+ 
++    /// Arm one accept for every connection that waits now. Whether accepts were queued.
++    fn accept_waiting(&mut self) -> bool {
++        if !self.accept_allowed() {
++            return false;
++        }
++        let depth = self.cfg.accept_depth;
++        let mut any = false;
++        for l in &mut self.listeners {
++            if l.wanted && !l.closed {
++                //: without a count, accepts stay armed as usual
++                l.waiting = raw::waiting_on(l.fd).unwrap_or(depth).min(COUNT_MAX);
++                any |= l.waiting > l.inflight;
++            }
++        }
++        if any {
++            self.sync_accepts();
++        }
++        for l in &mut self.listeners {
++            l.waiting = 0;
++        }
++        any
++    }
++
+     fn sync_accepts(&mut self) {
+         let allowed = self.accept_allowed();
+         let depth = self.cfg.accept_depth;
+@@ -894,7 +935,12 @@ impl Inner {
+                 //  of single-shot accepts bounds the overshoot by that number.
+                 //: after a failed accept (out of descriptors or memory) one accept probes until one succeeds,
+                 //  so a retry costs one failure and not a whole depth of them
+-                let target = if self.accept_probing { 1 } else { depth.max(1) };
++                let target = match (self.cfg.lab.count, self.accept_probing) {
++                    (true, true) => l.waiting.min(1),
++                    (true, false) => l.waiting,
++                    (false, true) => 1,
++                    (false, false) => depth.max(1),
++                };
+                 let fd = l.fd;
+                 if !direct {
+                     while self.listeners[i].inflight < target {
+@@ -911,7 +957,7 @@ impl Inner {
+                     }
+                     continue;
+                 }
+-                if self.cfg.lab.multi {
++                if self.cfg.lab.multi && !self.cfg.lab.count {
+                     if self.listeners[i].multi {
+                         continue;
+                     }
+diff --git c/src/uring/raw.rs w/src/uring/raw.rs
+index 109abe9..ab3040b 100644
+--- c/src/uring/raw.rs
++++ w/src/uring/raw.rs
+@@ -423,6 +423,24 @@ pub(super) fn enter_raw(fd: RawFd, to_submit: u32, min_complete: u32, timeout_ns
+     Ok(())
+ }
+ 
++/// How many connections wait to be accepted on a listening TCP socket.
++pub(super) fn waiting_on(fd: RawFd) -> io::Result<u32> {
++    const LISTEN: u8 = 10;
++    //: the first 32 bytes of struct tcp_info: eight bytes, then rto, ato, snd_mss, rcv_mss, unacked, sacked
++    let mut info = [0u32; 8];
++    let mut len = size_of_val(&info) as libc::socklen_t;
++    // SAFETY: the kernel writes at most len bytes into info.
++    let rc = unsafe { libc::getsockopt(fd, libc::IPPROTO_TCP, libc::TCP_INFO, info.as_mut_ptr().cast(), &raw mut len) };
++    if rc < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    if info[0].to_ne_bytes()[0] != LISTEN {
++        return Err(io::Error::other("not a listening TCP socket"));
++    }
++    //: a listening socket reports the length of its accept queue as unacked
++    Ok(info[6])
++}
++
+ /// Submit without waiting and without running deferred completion work.
+ pub(super) fn submit_raw(fd: RawFd, to_submit: u32) -> io::Result<()> {
+     // SAFETY: no argument block is passed, and the published entries stay valid until they complete.
