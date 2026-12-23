@@ -43,7 +43,7 @@ for item in base:v5 ${order//,/ }; do
         --property=RootDirectory=/srv/root --property=BindPaths=/srv --property=MountAPIVFS=yes \
         "${limits[@]}" --property=MemoryMax="$cap" --property=MemorySwapMax=0 --property=NetworkNamespacePath=/run/netns/server \
         --property="StandardOutput=truncate:/tmp/server-$round" --property=StandardError=inherit taskset -c 0 \
-        env HOME=/home/deploy JWT_SECRET=twelve-dollar-challenge HOST=0.0.0.0 PORT=3000 SQLITE_PATH="$db" OPEN_LIMIT="${climb_limit:-300000}" \
+        env HOME=/home/deploy JWT_SECRET=twelve-dollar-challenge HOST=0.0.0.0 PORT=3000 SQLITE_PATH="$db" OPEN_LIMIT="${climb_limit:-340000}" \
         PYTHONPATH="$entry" "${extra[@]}" "$entry/.venv/bin/python" -X gil=0 "$place/server.py"
     for _ in {1..120}; do ip netns exec users curl -sf --max-time 1 http://10.9.200.1:3000/health >/dev/null && break; sleep 0.5; done
     if (( burn )); then systemd-run --quiet --unit="burn-$round" python3 "$here/burn.py" "$burn"; fi

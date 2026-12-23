@@ -9,9 +9,11 @@ FULL = f"gc+wait+{NET}"
 BEST = f"lab:{FULL}+thp"
 #: The official shape at fixed users: a 60 s ramp and a 120 s hold, scored as a whole. A climb cannot judge the order of answers,
 #  because it stops at the first slow seconds, which the official score forgives when few requests are slow.
+ALL = f"lab+train2:{FULL}+thp+vfs"
+WIDE = f"lab+train2:gc+wait2+{NET}+thp+vfs"
 GROUPS = {
-    "order": (10, ["lab:v5@250000"] + [f"{BEST}{extra}@{users}" for users in (250000, 260000, 270000) for extra in ("", "+newest")] + [f"{BEST}+newest@280000"]),
-    "amount": (5, [f"{BEST}{extra}@{users}" for users in (260000, 270000) for extra in ("+newest", "+newest512", "+oldest")]),
+    "all": (10, [f"{BEST}+newest@270000", f"{ALL}+newest@270000", f"{ALL}+newest@280000", f"{ALL}+newest@290000", f"{ALL}+newest@300000",
+                 f"{WIDE}+newest512@280000", f"{WIDE}+newest512@290000", f"{WIDE}+newest512@300000"]),
 }
 
 jobs = [
