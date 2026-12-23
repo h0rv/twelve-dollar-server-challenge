@@ -15,20 +15,23 @@ def arms(*runs):
     return [f"{BEST}+{order}@{users}" for users, orders in runs for order in orders.split()]
 
 
-#: which change keeps kernel memory after a connection has closed?
-LEAK = ["lab:v5", f"{BEST}+aged", "lab:gc+wait+multi+l2+rings", "lab:gc+wait+pollfirst+noevent+rings", "lab:gc+wait+quickack"]
+FIXED = f"{BEST}+aged+renew"
+
+
+def churn(name, order, hold, fresh):
+    #: users that end their connections, a share `fresh` of all requests
+    return {
+        "name": name, "order": order, "users": 240000, "hold": hold, "target": 0, "profile": 0, "climb": 0,
+        "cap": "1750M", "fresh": fresh,
+    }
+
+
 jobs = [
-    {
-        "name": f"final {n}", "order": ",".join(["lab:v5@230000", "lab:v5@240000"] + arms((250000, "aged"))),
-        "users": 240000, "hold": 300, "target": 99, "profile": 0, "climb": 0, "cap": "1750M", "fresh": 0,
-    }
-    for n in range(1, 11)
-] + [
-    {
-        "name": f"churn {n}", "order": ",".join(f"{arm}@100000" for arm in (LEAK if n % 2 else LEAK[::-1])),
-        "users": 240000, "hold": 200, "target": 0, "profile": 0, "climb": 0, "cap": "1750M", "fresh": 0.3,
-    }
-    for n in range(1, 3)
+    churn("churn 1", f"{BEST}+aged@100000,{FIXED}@100000", 200, 0.3),
+    churn("churn 2", f"{FIXED}@100000,{BEST}+aged@100000", 200, 0.3),
+    churn("churn 3", f"{FIXED}@100000,{BEST}+aged@100000", 200, 0.3),
+    churn("long 1", f"{FIXED}@150000", 900, 0.2),
+    churn("long 2", f"{FIXED}@150000", 900, 0.2),
 ]
 builds = sorted({"base"} | {arm.split(":")[0] for job in jobs for arm in job["order"].split(",")})
 print("builds=" + json.dumps(builds))

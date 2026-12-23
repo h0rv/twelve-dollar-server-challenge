@@ -1,8 +1,26 @@
 diff --git c/src/uring/api.rs w/src/uring/api.rs
-index d052528..ddf85ed 100644
+index d052528..187c6fb 100644
 --- c/src/uring/api.rs
 +++ w/src/uring/api.rs
-@@ -240,6 +240,7 @@ impl Uring {
+@@ -124,16 +124,7 @@ impl Transport {
+             c.paused = true;
+             //: a multishot receive keeps producing data, so it has to be cancelled
+             if multishot && c.recv_armed && !c.cancel_sent {
+-                c.cancel_sent = true;
+-                c.inflight += 1;
+-                let (gn, slot) = (c.gn, self.slot);
+-                r.sqe(Sqe {
+-                    opcode: OP_ASYNC_CANCEL,
+-                    fd: -1,
+-                    addr: tag(T_RECV, gn, slot),
+-                    user_data: tag(T_CANCEL, gn, slot),
+-                    ..Default::default()
+-                });
++                r.cancel_recv(self.slot);
+             }
+         })
+     }
+@@ -240,6 +231,7 @@ impl Uring {
              PyRuntimeError::new_err("the io_uring transport needs the running current-thread runtime; call it from a coroutine")
          })?;
          let slots = max_connections + headroom;
@@ -10,7 +28,7 @@ index d052528..ddf85ed 100644
          let (table, nrings) = if direct {
              if !defer_taskrun {
                  return Err(PyValueError::new_err(
-@@ -279,6 +280,7 @@ impl Uring {
+@@ -279,6 +271,7 @@ impl Uring {
              buffers,
              buffer_size,
              table,
@@ -18,7 +36,7 @@ index d052528..ddf85ed 100644
          };
          //: with open_rings all of them, otherwise more rings are opened when connections need them
          let first = if open_rings { nrings as usize } else { 1 };
-@@ -286,6 +288,7 @@ impl Uring {
+@@ -286,6 +279,7 @@ impl Uring {
              .map(|k| RingState::open(&ring, direct, k).map_err(io_err))
              .collect::<PyResult<Vec<_>>>()?;
          let cfg = Config {
@@ -26,7 +44,7 @@ index d052528..ddf85ed 100644
              multishot,
              max_connections,
              accept_depth,
-@@ -321,6 +324,7 @@ impl Uring {
+@@ -321,11 +315,15 @@ impl Uring {
              accept_probing: false,
              ring_retry_at: None,
              starved: Vec::new(),
@@ -34,7 +52,15 @@ index d052528..ddf85ed 100644
              notes: Vec::new(),
              graveyard: Vec::new(),
              acceptors: Vec::new(),
-@@ -349,6 +353,7 @@ impl Uring {
+             now: Instant::now(),
+             sweep_at: idle_timeout.map(|t| Instant::now() + (t / 4).clamp(Duration::from_millis(5), Duration::from_secs(5))),
++            released: 0,
++            epoch: 0,
++            renew_at: None,
+             stats: Stats::default(),
+         });
+         inner.arm_mio();
+@@ -349,6 +347,7 @@ impl Uring {
                  closed: false,
                  inflight: 0,
                  per_ring: Vec::new(),
@@ -42,7 +68,7 @@ index d052528..ddf85ed 100644
                  cancel_sent: false,
              });
          }
-@@ -408,6 +413,7 @@ impl Uring {
+@@ -408,6 +407,7 @@ impl Uring {
                      closed: false,
                      inflight: 0,
                      per_ring: vec![0; r.rings.len()],
@@ -50,8 +76,16 @@ index d052528..ddf85ed 100644
                      cancel_sent: false,
                  });
              }
+@@ -458,6 +458,7 @@ fn collect_stats(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+         d.set_item("cq_recv", s.cq_recv)?;
+         d.set_item("cq_send", s.cq_send)?;
+         d.set_item("cq_other", s.cq_other)?;
++        d.set_item("renewed", s.renewed)?;
+         d.set_item("accepted", s.accepted)?;
+         d.set_item("rejected", s.rejected)?;
+         d.set_item("closed", s.closed)?;
 diff --git c/src/uring/driver.rs w/src/uring/driver.rs
-index 94f1a19..76f1dbb 100644
+index 94f1a19..717e3c8 100644
 --- c/src/uring/driver.rs
 +++ w/src/uring/driver.rs
 @@ -57,7 +57,7 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
@@ -71,7 +105,7 @@ index 94f1a19..76f1dbb 100644
              || overflowed;
          let limit = match (timeout, r.timeout()) {
              (Some(a), Some(b)) => Some(a.min(b)),
-@@ -165,7 +166,21 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
+@@ -165,7 +166,22 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
              drain(py, k, budget);
          }
      }
@@ -88,12 +122,21 @@ index 94f1a19..76f1dbb 100644
      inner(|r| {
 +        //: waiting requests hold buffers, so more receives would only fail again
 +        if r.cfg.lab.age.is_none() && r.ready.len() > 1024 {
++            r.renew_receives();
 +            return;
 +        }
          let half = r.rings[0].bufs.count() as usize / 2;
          //: bounded so that a burst cannot dry the buffers again
          let take = r.starved.len().min(half);
-@@ -222,6 +237,7 @@ fn enter_others() -> bool {
+@@ -175,6 +191,7 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
+                 r.arm_recv(slot);
+             }
+         }
++        r.renew_receives();
+     });
+     deliver_notes(py);
+     drain_graveyard();
+@@ -222,6 +239,7 @@ fn enter_others() -> bool {
  /// Take up to `budget` completions of one ring and run their handlers.
  fn drain(py: Python<'_>, ring: usize, budget: usize) {
      let mut handled = 0usize;
@@ -101,7 +144,7 @@ index 94f1a19..76f1dbb 100644
      let mut batch = [Cqe {
          user_data: 0,
          res: 0,
-@@ -249,6 +265,9 @@ fn drain(py: Python<'_>, ring: usize, budget: usize) {
+@@ -249,6 +267,9 @@ fn drain(py: Python<'_>, ring: usize, budget: usize) {
          }
          handled += n;
          for cqe in &batch[..n] {
@@ -111,7 +154,7 @@ index 94f1a19..76f1dbb 100644
              dispatch(py, *cqe, ring);
          }
          inner(|r| r.rings[ring].bufs.publish());
-@@ -266,7 +285,7 @@ fn dispatch(py: Python<'_>, cqe: Cqe, ring: usize) {
+@@ -266,7 +287,7 @@ fn dispatch(py: Python<'_>, cqe: Cqe, ring: usize) {
      let slot = cqe.user_data as u32;
      let gn = (cqe.user_data >> 32) as u32 & 0xFF_FFFF;
      match op {
@@ -120,7 +163,7 @@ index 94f1a19..76f1dbb 100644
          T_SEND => send_done(cqe, slot, gn),
          T_ACCEPT => accept_done(py, cqe, slot, ring),
          T_CLOSE | T_SHUTDOWN | T_CANCEL => inner(|r| {
-@@ -319,9 +338,9 @@ enum Step {
+@@ -319,9 +340,9 @@ enum Step {
      Lost(i32),
  }
  
@@ -132,7 +175,7 @@ index 94f1a19..76f1dbb 100644
      let res = cqe.res;
      let step = inner(|r| {
          r.stats.cq_recv += 1;
-@@ -341,6 +360,9 @@ fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32, ring: usize) {
+@@ -341,6 +362,9 @@ fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32, ring: usize) {
          let paused = c.paused;
          let stream = c.stream;
          if res > 0 {
@@ -142,7 +185,7 @@ index 94f1a19..76f1dbb 100644
              let Some(b) = bid else { return Step::Skip };
              if live {
                  return Step::Data(r.rings[ring].bufs.get(b, res as usize), res as usize, b);
-@@ -381,9 +403,15 @@ fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32, ring: usize) {
+@@ -381,9 +405,15 @@ fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32, ring: usize) {
      match step {
          Step::Skip => {}
          Step::Data(ptr, len, bid) => {
@@ -161,7 +204,22 @@ index 94f1a19..76f1dbb 100644
              let delivered = inner(|r| {
                  let now = r.now;
                  let idle = r.cfg.idle_timeout.is_some();
-@@ -529,6 +557,7 @@ fn accept_done(py: Python<'_>, cqe: Cqe, li: u32, ring: usize) {
+@@ -430,12 +460,12 @@ fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32, ring: usize) {
+ }
+ 
+ /// Re-arm a callback connection's receive and free the slot if this was its last entry.
+-/// A stream is armed again only when a coroutine asks for more.
++/// A stream is armed again only when a coroutine asks for more, or still waits after a cancelled receive.
+ fn finish_recv(slot: u32, gn: u32, more: bool, res: i32) {
+     inner(|r| {
+         if r.conn_live(slot, gn) {
+             let stream = r.conns[slot as usize].stream;
+-            if !stream && !more && (res > 0 || res == -libc::ECANCELED) {
++            if !more && (res == -libc::ECANCELED || !stream && res > 0) {
+                 r.arm_recv(slot);
+             }
+             r.maybe_free(slot);
+@@ -529,6 +559,7 @@ fn accept_done(py: Python<'_>, cqe: Cqe, li: u32, ring: usize) {
              l.inflight -= 1;
              l.per_ring[ring] = l.per_ring[ring].saturating_sub(1);
              l.cancel_sent = false;
@@ -169,7 +227,7 @@ index 94f1a19..76f1dbb 100644
              if r.cfg.direct {
                  r.rings[ring].accepts = r.rings[ring].accepts.saturating_sub(1);
              }
-@@ -562,7 +591,9 @@ fn accept_done(py: Python<'_>, cqe: Cqe, li: u32, ring: usize) {
+@@ -562,7 +593,9 @@ fn accept_done(py: Python<'_>, cqe: Cqe, li: u32, ring: usize) {
                  }
              }
          }
@@ -181,7 +239,7 @@ index 94f1a19..76f1dbb 100644
          }
          accepted
 diff --git c/src/uring/mod.rs w/src/uring/mod.rs
-index cbcc5a5..25a5ab7 100644
+index cbcc5a5..e450aa0 100644
 --- c/src/uring/mod.rs
 +++ w/src/uring/mod.rs
 @@ -51,7 +51,7 @@ use pyo3::{
@@ -193,7 +251,20 @@ index cbcc5a5..25a5ab7 100644
      SQE_IO_LINK, Sqe,
  };
  
-@@ -74,8 +74,50 @@ fn tag(op: u64, gn: u32, slot: u32) -> u64 {
+@@ -68,14 +68,66 @@ const MAX_RINGS: u32 = 16;
+ const RETRY_ACCEPT_AFTER: Duration = Duration::from_millis(50);
+ const RETRY_RING_AFTER: Duration = Duration::from_secs(1);
+ const SLOT_CHUNK: u32 = 1024;
++//: Before Linux 6.10 or so, an entry on a direct descriptor keeps every descriptor closed after it was
++//  submitted in memory, about 4 KB each, until the entry completes. A multishot receive can last as long as
++//  its connection, so after this many closes the receives armed before them are cancelled and armed again.
++const RENEW_AFTER: u32 = 16_384;
++//: receives renewed, and connection records looked at, in one pass
++const RENEW_BATCH: usize = 128;
++const RENEW_SCAN: usize = 4096;
+ 
+ #[inline]
+ fn tag(op: u64, gn: u32, slot: u32) -> u64 {
      op << 56 | (gn as u64 & 0xFF_FFFF) << 32 | slot as u64
  }
  
@@ -212,6 +283,8 @@ index cbcc5a5..25a5ab7 100644
 +    oldest: usize,
 +    //: with newest first, the oldest request gets every fourth answer, but only once it has waited this long
 +    age: Option<Duration>,
++    //: renew old receives after many closes
++    renew: bool,
 +}
 +
 +impl Lab {
@@ -220,6 +293,7 @@ index cbcc5a5..25a5ab7 100644
 +        for word in std::env::var("TONIO_LAB").unwrap_or_default().split(',') {
 +            match word {
 +                "multi" => lab.multi = true,
++                "renew" => lab.renew = true,
 +                "noevent" => lab.noevent = true,
 +                "pollfirst" => lab.pollfirst = true,
 +                "newest" => lab.newest = 128,
@@ -244,7 +318,7 @@ index cbcc5a5..25a5ab7 100644
      multishot: bool,
      max_connections: u32,
      accept_depth: u32,
-@@ -109,6 +151,7 @@ struct RingOptions {
+@@ -109,6 +161,7 @@ struct RingOptions {
      buffer_size: u32,
      //: entries of the fixed-file table, zero without direct descriptors
      table: u32,
@@ -252,7 +326,15 @@ index cbcc5a5..25a5ab7 100644
  }
  
  #[derive(Default, Clone)]
-@@ -164,6 +207,8 @@ struct Listener {
+@@ -136,6 +189,7 @@ struct Stats {
+     mio_wakes: u64,
+     callback_errors: u64,
+     idle_closed: u64,
++    renewed: u64,
+     streams_accepted: u64,
+ }
+ 
+@@ -164,6 +218,8 @@ struct Listener {
      inflight: u32,
      //: accept entries in flight on each ring (direct mode only ever uses more than ring 0)
      per_ring: Vec<u32>,
@@ -261,10 +343,12 @@ index cbcc5a5..25a5ab7 100644
      cancel_sent: bool,
  }
  
-@@ -177,6 +222,11 @@ struct Conn {
+@@ -177,6 +233,13 @@ struct Conn {
      //: kernel entries that have not completed yet
      inflight: u16,
      recv_armed: bool,
++    //: the value of `Inner::epoch` when the receive was armed
++    epoch: u32,
 +    //: a receive has been submitted before
 +    seen: bool,
 +    //: a completed receive waits in `Inner::ready`, and later ones of this connection wait here, in order
@@ -273,7 +357,7 @@ index cbcc5a5..25a5ab7 100644
      cancel_sent: bool,
      paused: bool,
      eof: bool,
-@@ -274,7 +324,7 @@ impl RingState {
+@@ -274,7 +337,7 @@ impl RingState {
              ring.raw
                  .register_files_sparse(o.table)
                  .map_err(|e| io::Error::new(e.kind(), format!("registering a fixed-file table of {} entries: {e}", o.table)))?;
@@ -282,7 +366,7 @@ index cbcc5a5..25a5ab7 100644
                  // SAFETY: plain eventfd creation, checked below. The ring owns it from here and closes it on drop.
                  ring.efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
                  if ring.efd < 0 {
-@@ -291,6 +341,11 @@ impl RingState {
+@@ -291,6 +354,11 @@ impl RingState {
          let keep = if margin { (self.table / 8).min(1024) } else { 0 };
          self.table.saturating_sub(self.used + self.accepts + keep)
      }
@@ -294,7 +378,7 @@ index cbcc5a5..25a5ab7 100644
  }
  
  impl Drop for RingState {
-@@ -317,6 +372,7 @@ struct Inner {
+@@ -317,12 +385,19 @@ struct Inner {
      accept_probing: bool,
      ring_retry_at: Option<Instant>,
      starved: Vec<(u32, u32)>,
@@ -302,10 +386,23 @@ index cbcc5a5..25a5ab7 100644
      notes: Vec<(u32, u32, Note)>,
      graveyard: Vec<Py<PyAny>>,
      acceptors: Vec<Acceptor>,
-@@ -456,12 +512,14 @@ impl Inner {
+     //: the time at the end of the last wait, kept only with an idle timeout
+     now: Instant,
+     sweep_at: Option<Instant>,
++    //: direct descriptors closed since the last renewal of receives began
++    released: u32,
++    //: counts the renewals
++    epoch: u32,
++    //: the next connection record that the renewal under way looks at
++    renew_at: Option<usize>,
+     stats: Stats,
+ }
+ 
+@@ -456,12 +531,15 @@ impl Inner {
              return;
          }
          c.recv_armed = true;
++        c.epoch = self.epoch;
 +        let first = if self.cfg.lab.pollfirst && !c.seen { RECV_POLL_FIRST } else { 0 };
 +        c.seen = true;
          c.inflight += 1;
@@ -318,7 +415,63 @@ index cbcc5a5..25a5ab7 100644
              fd: c.fd,
              len: if c.stream { c.want } else { 0 },
              user_data: tag(T_RECV, c.gn, slot),
-@@ -724,6 +782,36 @@ impl Inner {
+@@ -673,9 +751,55 @@ impl Inner {
+     fn release_slot(&mut self, ring: usize) {
+         let r = &mut self.rings[ring];
+         r.used = r.used.saturating_sub(1);
++        self.released = self.released.saturating_add(1);
+         self.sync_accepts();
+     }
+ 
++    /// Cancel a batch of the receives that were armed before many descriptors closed. The cancelled receive
++    /// completes with ECANCELED and is armed again there. Bytes that arrive in between stay in the socket.
++    fn renew_receives(&mut self) {
++        let from = match self.renew_at {
++            Some(at) => at,
++            None if self.cfg.lab.renew && self.released >= RENEW_AFTER => {
++                self.released = 0;
++                self.epoch = self.epoch.wrapping_add(1);
++                0
++            }
++            None => return,
++        };
++        let end = self.conns.len().min(from + RENEW_SCAN);
++        let mut at = from;
++        let mut left = RENEW_BATCH;
++        while at < end && left > 0 {
++            let c = &self.conns[at];
++            if c.used && c.recv_armed && !c.cancel_sent && !c.closing && !c.dead && c.epoch != self.epoch {
++                self.cancel_recv(at as u32);
++                self.stats.renewed += 1;
++                left -= 1;
++            }
++            at += 1;
++        }
++        self.renew_at = (at < self.conns.len()).then_some(at);
++    }
++
++    /// Cancel the armed receive, on the ring that holds it.
++    fn cancel_recv(&mut self, slot: u32) {
++        let c = &mut self.conns[slot as usize];
++        c.cancel_sent = true;
++        c.inflight += 1;
++        let (gn, ring) = (c.gn, c.ring as usize);
++        self.push_group(
++            ring,
++            &[Sqe {
++                opcode: OP_ASYNC_CANCEL,
++                fd: -1,
++                addr: tag(T_RECV, gn, slot),
++                user_data: tag(T_CANCEL, gn, slot),
++                ..Default::default()
++            }],
++        );
++    }
++
+     /// Ask ring 0 to tell us when ring `k` has deferred work, through the ring's eventfd.
+     fn arm_wake(&mut self, k: usize) {
+         self.rings[k].wake_armed = true;
+@@ -724,6 +848,36 @@ impl Inner {
                      }
                      continue;
                  }
@@ -355,7 +508,7 @@ index cbcc5a5..25a5ab7 100644
                  //: an accept that finds the table full has already taken the connection off the
                  //  listen queue, and the kernel can only reset it. So an accept is armed on a
                  //  ring only while the ring has more free slots than accepts in flight. The
-@@ -808,6 +896,71 @@ impl Inner {
+@@ -808,6 +962,71 @@ impl Inner {
          }
      }
  
