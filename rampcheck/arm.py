@@ -11,6 +11,10 @@ CHANGES = {
     "wait": [("WAIT_COMPLETIONS = 128\nWAIT_TIME = 0.002\n", "WAIT_COMPLETIONS = 256\nWAIT_TIME = 0.004\n")],
     "window": [("WRITE_WINDOW = 0.020\n", "WRITE_WINDOW = 0.040\n")],
     "ckpt": [("CHECKPOINT_WRITES = 8192\n", "CHECKPOINT_WRITES = 32768\n")],
+    "lazy": [("            wait_max=WAIT_TIME,\n", "            wait_max=WAIT_TIME,\n            lazy_rings=True,\n")],
+    "l2": [("            listeners=8,\n", "            listeners=2,\n")],
+    #: run.sh sets the environment for this one
+    "thp": [],
     "b128": [("            wait_max=WAIT_TIME,\n", "            wait_max=WAIT_TIME,\n            cqe_budget=128,\n")],
 }
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Run arms one after another on one CPU through the official load shape: a 60 s ramp and a hold, both counted.
 # sudo bash rampcheck/run.sh ORDER USERS HOLD_S TARGET DISK_MB PROFILE. ORDER is a comma separated list of arms
-# from arm.py. A first round measures how busy the CPU is without help. The later rounds take enough of the CPU away
+# BUILD:CHANGES, where build.sh made BUILD and arm.py lists CHANGES. A first round measures how busy the CPU is without help. The later rounds take enough of the CPU away
 # to make it TARGET percent busy in the hold. DISK_MB limits the disk in MB/s, and 0 means no limit.
-# It expects the built entry in /srv/entry and feed.db, tokens.json and load in /srv/data.
+# It expects the built entries in /srv/entries and feed.db, tokens.json and load in /srv/data.
 set -Eeuo pipefail
 trap 'echo "Failed at line $LINENO, status $?"' ERR
 trap 'kill $(jobs -p) 2>/dev/null || :' EXIT
@@ -27,22 +27,24 @@ if (( disk )); then
     for side in Read Write; do limits+=("--property=IO${side}BandwidthMax=/srv ${disk}M" "--property=IO${side}IOPSMax=/srv 16000"); done
 fi
 round=0
-for arm in v5 ${order//,/ }; do
+for arm in base:v5 ${order//,/ }; do
+    entry=/srv/entries/${arm%%:*} changes=${arm#*:} place=/srv/arms/${arm/:/-}
+    extra=(); if [[ $changes == *thp* ]]; then extra=(MIMALLOC_ALLOW_LARGE_OS_PAGES=1 GLIBC_TUNABLES=glibc.malloc.hugetlb=1); fi
     round=$((round + 1)); unit=server-$round; db=/srv/run/feed.db
-    mkdir -p "/srv/arms/$arm" /srv/run
-    python3 "$here/arm.py" "$arm" /srv/entry/server.py "/srv/arms/$arm/server.py"
+    mkdir -p "$place" /srv/run
+    python3 "$here/arm.py" "$changes" "$entry/server.py" "$place/server.py"
     rm -f "$db"{,-wal,-shm}; cp /srv/data/feed.db "$db"; chown -R deploy:deploy /srv/run /srv/arms; sync
     systemd-run --quiet --unit="$unit" --uid=deploy --gid=deploy --property=Type=exec --property=LimitNOFILE=65535 \
         "${limits[@]}" --property=MemoryMax=1750M --property=MemorySwapMax=0 --property=NetworkNamespacePath=/run/netns/server \
         --property="StandardOutput=truncate:/tmp/server-$round" --property=StandardError=inherit taskset -c 0 \
         env HOME=/home/deploy JWT_SECRET=twelve-dollar-challenge HOST=0.0.0.0 PORT=3000 SQLITE_PATH="$db" \
-        PYTHONPATH=/srv/entry /srv/entry/.venv/bin/python -X gil=0 "/srv/arms/$arm/server.py"
+        PYTHONPATH="$entry" "${extra[@]}" "$entry/.venv/bin/python" -X gil=0 "$place/server.py"
     for _ in {1..120}; do ip netns exec users curl -sf --max-time 1 http://10.9.200.1:3000/health >/dev/null && break; sleep 0.5; done
     if (( burn )); then systemd-run --quiet --unit="burn-$round" python3 "$here/burn.py" "$burn"; fi
     python3 "$here/busy.py" >"/tmp/busy-$round" & busy=$!
     if (( profile && round > 1 )); then
         for at in 48 85; do
-            (sleep "$at"; taskset -c 1 perf record -q -C 0 -F 1999 -e cpu-clock -o "/tmp/perf-$round-$at" -- sleep 10 >/dev/null 2>&1) &
+            (sleep "$at"; taskset -c 1 perf record -q -g -C 0 -F 1999 -e cpu-clock -o "/tmp/perf-$round-$at" -- sleep 10 >/dev/null 2>&1) &
         done
     fi
     systemd-run --quiet --wait --pipe --expand-environment=no --unit="users-$round" --property=LimitNOFILE=1000000 \
@@ -53,6 +55,9 @@ for arm in v5 ${order//,/ }; do
         exec taskset -c 1-3 /srv/data/load "$@"' _ -paced -n="$users" -warm=60s -duration="${hold}s" -seed="$((100 + round))" \
         >"/tmp/users-$round" 2>&1 || echo "round $round: the load client stopped early"
     kill "$busy" || :
+    pid=$(systemctl show -p MainPID --value "$unit")
+    echo "MEM round=$round arm=$arm $(awk '/^(Rss|Anonymous|AnonHugePages):/{printf "%s%dMB ", $1, $2 / 1024}' "/proc/$pid/smaps_rollup") $(grep -E '^(sock|slab|kernel) ' "/sys/fs/cgroup/system.slice/$unit.service/memory.stat" | awk '{printf "%s:%dMB ", $1, $2 / 1048576}')"
+    grep 'opened ring' "/tmp/server-$round" | sed "s/^/RING round=$round /" || :
     used=$(awk '/^usage_usec/{print $2}' "/sys/fs/cgroup/system.slice/$unit.service/cpu.stat")
     peak=$(cat "/sys/fs/cgroup/system.slice/$unit.service/memory.peak")
     whole=$(grep '^WHOLE ' "/tmp/users-$round" || echo "COLLAPSED $(grep -m1 '^panic' "/tmp/users-$round" || :)")
@@ -73,9 +78,11 @@ for arm in v5 ${order//,/ }; do
     if (( profile && round > 1 )); then
         for at in 48 85; do
             echo "PROFILE round=$round from=${at}s"
-for keys in comm,dso dso,symbol; do
-                perf report -i "/tmp/perf-$round-$at" --stdio --no-children -s "$keys" -g none --percent-limit 0.05 2>/dev/null | grep -E '^ +[0-9]' | sed -E "s/^ +/PROF $keys /; s/ +/ /g" || :
+            data=/tmp/perf-$round-$at
+            for keys in comm,dso dso,symbol; do
+                perf report -i "$data" --stdio --no-children -s "$keys" -g none --percent-limit 0.05 2>/dev/null | grep -E '^ +[0-9]' | sed -E "s/^ +/PROF self $keys /; s/ +/ /g" || :
             done
+            perf report -i "$data" --stdio --children -s symbol -g none --percent-limit 0.3 2>/dev/null | grep -E '^ +[0-9]' | sed -E "s/^ +/PROF children /; s/ +/ /g" || :
         done
     fi
     sleep 5
