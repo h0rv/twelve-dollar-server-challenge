@@ -1,0 +1,44 @@
+name: library tests
+on:
+  push:
+    branches: [bench/ramp]
+    paths: ['rampcheck/library/**']
+permissions:
+  contents: read
+
+jobs:
+  library:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: transport, run: 'python -m pytest -q --noconftest tests/colored/test_uring_net.py' }
+          - { name: suite, run: 'python -m pytest -q tests' }
+          - { name: lint, run: 'cargo fmt --check && cargo clippy --locked --release -- -D warnings' }
+          # The pause test must fail without the fix.
+          - { name: before, run: '! python -m pytest -q --noconftest tests/colored/test_uring_net.py -k pause_reading_stops' }
+    name: ${{ matrix.name }}
+    # Linux 6.8, as on the box
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: ramp }
+      - shell: bash
+        run: |
+          set -o pipefail
+          uname -r
+          git clone -q https://github.com/h0rv/tonio.git tonio && cd tonio
+          git checkout -q c2c5582
+          git apply ../ramp/rampcheck/library/tests.patch
+          if [ '${{ matrix.name }}' != before ]; then git apply ../ramp/rampcheck/library/source.patch; fi
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          export PATH="$HOME/.local/bin:$PATH"
+          uv venv -q --managed-python --python 3.15.3t .venv
+          . .venv/bin/activate
+          uv pip install -q 'maturin==1.16.0' 'pytest~=9.0' 'trustme~=1.2'
+          if [ '${{ matrix.name }}' != lint ]; then maturin develop --locked 2>&1 | tail -3; fi
+          sudo sysctl -qw kernel.io_uring_disabled=0
+          ulimit -n 20000 || ulimit -n "$(ulimit -Hn)"
+          export PYO3_PYTHON="$PWD/.venv/bin/python"
+          timeout 900 bash -c '${{ matrix.run }}'
