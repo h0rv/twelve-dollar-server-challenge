@@ -61,10 +61,13 @@ NATIVE = f"{OFF}+nativehttp"
 DIRECT = NATIVE.replace("+native:", "+kernel5+native+closing:")
 #: the same server on other builds of CPython 3.15.3. The ones with the GIL only measure what free threading costs.
 PYV3, OWN, GIL = (DIRECT.replace("+closing:", f"+closing+{words}:") for words in ("pyv3", "own+bolt", "gil"))
-jobs = machines(6, "python", PYV3, OWN, f"{GIL}+mimalloc", f"{GIL}+mimalloc+jit", base=DIRECT, shape="full") + [
-    #: the version before and this one at the same number of users, on the same machine
+#: who is answered first when the server is behind: newest first as before, in order, or in order with overdue requests last
+AGED6 = DIRECT.replace("+kernel5+", "+kernel5+order+") + "+prefetch"
+ONTIME, INORDER = AGED6.replace("+aged+", "+ontime+"), AGED6.replace("+aged+", "+")
+RULES = [f"{AGED6}@300000", f"{ONTIME}@300000", f"{INORDER}@300000", f"{ONTIME}@310000"]
+jobs = [
     {
-        "name": f"final {n}", "order": f"{DIRECT}+prefetch@290000,{LEAN}+prefetch@300000,{DIRECT}+prefetch@300000,{DIRECT}+prefetch@310000",
+        "name": f"final {n}", "order": ",".join(RULES if n % 2 else RULES[::-1]),
         "users": 240000, "hold": 300, "target": 99, "profile": 0, "climb": 0, "cap": "1750M", "fresh": 0,
     }
     for n in range(1, 9)

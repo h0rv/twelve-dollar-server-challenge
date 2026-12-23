@@ -28,7 +28,7 @@ jobs:
           case ${{ matrix.name }} in
               untouched) tonio='' gor='' ;;
               previous) tonio='rings lab kernel kernel2 kernel3' gor='rings later' ;;
-              native) tonio='rings lab kernel kernel2 kernel3 kernel4 kernel5' gor='rings later native closing' ;;
+              native) tonio='rings lab kernel kernel2 kernel3 kernel4 kernel5 order' gor='rings later native closing' ;;
           esac
           for p in $tonio; do git -C tonio apply --index "$PWD/ramp/rampcheck/patches/$p.patch"; done
           for p in $gor; do git -C gor apply --index "$PWD/ramp/rampcheck/patches/$p.goroutines.patch"; done

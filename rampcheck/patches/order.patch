@@ -1,0 +1,169 @@
+diff --git i/src/uring/api.rs w/src/uring/api.rs
+index 2c0f6ea..803cc92 100644
+--- i/src/uring/api.rs
++++ w/src/uring/api.rs
+@@ -338,6 +338,7 @@ impl Uring {
+             ring_retry_at: None,
+             starved: Vec::new(),
+             ready: VecDeque::new(),
++            overdue: VecDeque::new(),
+             notes: Vec::new(),
+             graveyard: Vec::new(),
+             acceptors: Vec::new(),
+@@ -524,6 +525,7 @@ fn collect_stats(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+         d.set_item("flushes", s.flushes)?;
+         d.set_item("http_direct", s.http_direct)?;
+         d.set_item("http_adopted", s.http_adopted)?;
++        d.set_item("overdue", s.overdue)?;
+         d.set_item("send_short", s.send_short)?;
+         d.set_item("overflow_turns", s.overflow_turns)?;
+         d.set_item("cq_overflow", overflow)?;
+diff --git i/src/uring/driver.rs w/src/uring/driver.rs
+index 71ead56..d515ccb 100644
+--- i/src/uring/driver.rs
++++ w/src/uring/driver.rs
+@@ -116,6 +116,7 @@ pub(crate) fn wait(py: Python<'_>, timeout: Option<Duration>) -> io::Result<bool
+             || others
+             || !r.starved.is_empty()
+             || !r.ready.is_empty()
++            || !r.overdue.is_empty()
+             || overflowed;
+         let limit = match (timeout, r.timeout()) {
+             (Some(a), Some(b)) => Some(a.min(b)),
+diff --git i/src/uring/mod.rs w/src/uring/mod.rs
+index 3476d39..968ebb5 100644
+--- i/src/uring/mod.rs
++++ w/src/uring/mod.rs
+@@ -115,6 +115,9 @@ struct Lab {
+     oldest: usize,
+     //: with newest first, the oldest request gets every fourth answer, but only once it has waited this long
+     age: Option<Duration>,
++    //: answer in order of arrival, but put a request that has waited this long behind those that can still be on
++    //  time. It is answered when none of them wait, or with `age` as above.
++    ontime: Option<Duration>,
+     //: renew old receives after this many closes, zero for never
+     renew: u32,
+     //: receive buffers per ring and the bytes in each, instead of the caller's
+@@ -151,6 +154,10 @@ impl Lab {
+                 "aged" => (lab.newest, lab.age) = (128, Some(Duration::from_secs(8))),
+                 "aged256" => (lab.newest, lab.age) = (256, Some(Duration::from_secs(8))),
+                 "oldest" => lab.oldest = 128,
++                "ontime" | "ontime300" => {
++                    let limit = Duration::from_millis(if word == "ontime" { 400 } else { 300 });
++                    (lab.newest, lab.age, lab.ontime) = (128, Some(Duration::from_secs(8)), Some(limit));
++                }
+                 "buf1k" => lab.bufs = Some((1024, 1024)),
+                 "buf512" => lab.bufs = Some((2048, 512)),
+                 "flush32" => lab.flush = 32,
+@@ -220,6 +227,7 @@ struct Stats {
+     flushes: u64,
+     http_direct: u64,
+     http_adopted: u64,
++    overdue: u64,
+     sqes: u64,
+     cqes: u64,
+     cq_accept: u64,
+@@ -459,6 +467,8 @@ struct Inner {
+     ring_retry_at: Option<Instant>,
+     starved: Vec<(u32, u32)>,
+     ready: VecDeque<(Cqe, usize, Instant, Option<Py<PyBytes>>)>,
++    //: with `ontime`, the requests that waited too long, oldest first
++    overdue: VecDeque<(Cqe, usize, Instant, Option<Py<PyBytes>>)>,
+     notes: Vec<(u32, u32, Note)>,
+     graveyard: Vec<Py<PyAny>>,
+     acceptors: Vec<Acceptor>,
+@@ -1177,12 +1187,16 @@ impl Inner {
+     /// The next receive to answer, with the later ones of the same connection. The oldest one gets a share, so none waits forever.
+     #[allow(clippy::type_complexity)]
+     fn take_ready(&mut self, n: usize) -> Option<(Cqe, usize, Option<Py<PyBytes>>, Vec<(Cqe, Option<Py<PyBytes>>)>)> {
+-        let front = match self.cfg.lab.age {
+-            _ if self.cfg.lab.newest == 0 => true,
+-            Some(age) => n % 4 == 3 && self.ready.front()?.2.elapsed() >= age,
+-            None => n % 8 == 7,
++        let (cqe, ring, _, data) = if let Some(limit) = self.cfg.lab.ontime {
++            self.take_on_time(n, limit)?
++        } else {
++            let front = match self.cfg.lab.age {
++                _ if self.cfg.lab.newest == 0 => true,
++                Some(age) => n % 4 == 3 && self.ready.front()?.2.elapsed() >= age,
++                None => n % 8 == 7,
++            };
++            if front { self.ready.pop_front()? } else { self.ready.pop_back()? }
+         };
+-        let (cqe, ring, _, data) = if front { self.ready.pop_front()? } else { self.ready.pop_back()? };
+         let slot = cqe.user_data as u32;
+         if !self.conn_live(slot, (cqe.user_data >> 32) as u32 & 0xFF_FFFF) {
+             //: the slot may belong to a new connection with receives of its own in the list
+@@ -1193,6 +1207,23 @@ impl Inner {
+         Some((cqe, ring, data, std::mem::take(&mut c.later)))
+     }
+ 
++    /// The oldest request that is not overdue, or else the oldest one that is.
++    #[allow(clippy::type_complexity)]
++    fn take_on_time(&mut self, n: usize, limit: Duration) -> Option<(Cqe, usize, Instant, Option<Py<PyBytes>>)> {
++        //: once per pass, which is short against the limit
++        if n == 0 {
++            while self.ready.front().is_some_and(|r| r.2.elapsed() >= limit) {
++                self.overdue.extend(self.ready.pop_front());
++                self.stats.overdue += 1;
++            }
++        }
++        let age = self.cfg.lab.age.unwrap_or_default();
++        if n % 4 == 3 && self.overdue.front().is_some_and(|r| r.2.elapsed() >= age) {
++            return self.overdue.pop_front();
++        }
++        self.ready.pop_front().or_else(|| self.overdue.pop_front())
++    }
++
+     fn next_slot(&mut self) -> Option<u32> {
+         if self.free.is_empty() {
+             //: records are made as connections arrive, so a high limit costs nothing until it is used
+diff --git i/tests/colored/test_uring_net.py w/tests/colored/test_uring_net.py
+index b0a6378..767dad7 100644
+--- i/tests/colored/test_uring_net.py
++++ w/tests/colored/test_uring_net.py
+@@ -1702,6 +1702,44 @@ def test_direct_multishot_accept_opens_no_ring_for_a_table_it_cannot_use(monkeyp
+     assert stats['rings'] == 1 and stats['accepted'] == 50 and stats['accept_errors'] == 0
+ 
+ 
++def test_requests_that_can_be_on_time_go_before_overdue_ones_and_all_are_answered(monkeypatch):
++    monkeypatch.setenv('TONIO_LAB', 'ontime')
++    served = []
++
++    class Slow(Echo):
++        def data_received(self, data):
++            served.append(data)
++            time.sleep(0.005)
++            self.tr.write(data)
++
++    def client(port):
++        #: 2 s of work at once, then a few requests while most of it is overdue
++        first = [socket.create_connection((HOST, port)) for _ in range(400)]
++        second = [socket.create_connection((HOST, port)) for _ in range(5)]
++        for i, c in enumerate(first):
++            c.sendall(b'a%03d' % i)
++        time.sleep(1)
++        for i, c in enumerate(second):
++            c.sendall(b'b%03d' % i)
++        for name, clients in ((b'a', first), (b'b', second)):
++            for i, c in enumerate(clients):
++                assert recv_exact(c, 4) == b'%c%03d' % (name[0], i)
++                c.close()
++
++    async def main():
++        ring = Uring()
++        sock, port = await serve_echo(ring, Slow)
++        await t.spawn_blocking(client, port)
++        stats = ring.stats()
++        ring.close()
++        sock.close()
++        return stats
++
++    stats = run(main)
++    assert len(served) == len(set(served)) == 405 and stats['overdue'] > 100
++    assert max(served.index(b'b%03d' % i) for i in range(5)) < 350
++
++
+ def test_direct_slots_are_reused_across_churn_and_close_releases_them():
+     rounds = 600
+ 
