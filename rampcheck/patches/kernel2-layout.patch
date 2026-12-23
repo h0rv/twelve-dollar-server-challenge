@@ -1,0 +1,246 @@
+diff --git c/src/uring/api.rs w/src/uring/api.rs
+index e2a754e..506537d 100644
+--- c/src/uring/api.rs
++++ w/src/uring/api.rs
+@@ -485,7 +485,7 @@ fn collect_stats(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+         with(|r| {
+             let used = r.conns.iter().filter(|c| c.used).count();
+             let queued: usize = r.conns.iter().map(|c| c.q.len()).sum();
+-            let ready: usize = r.conns.iter().filter(|c| c.ready.is_some()).count();
++            let ready: usize = r.conns.iter().filter(|c| c.rare.as_ref().is_some_and(|rare| rare.ready.is_some())).count();
+             [
+                 ("slots", r.cfg.slots as usize),
+                 ("slots_used", used),
+diff --git c/src/uring/driver.rs w/src/uring/driver.rs
+index ca122de..2e925c9 100644
+--- c/src/uring/driver.rs
++++ w/src/uring/driver.rs
+@@ -483,7 +483,7 @@ fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32, ring: usize, data: Op
+                     return false;
+                 }
+                 c.idle_since = None;
+-                if let Some(old) = c.ready.replace(bytes.clone().unbind()) {
++                if let Some(old) = c.rare().ready.replace(bytes.clone().unbind()) {
+                     r.graveyard.push(old.into_any());
+                 }
+                 if c.rd_waiting {
+@@ -775,7 +775,7 @@ fn new_stream(py: Python<'_>, acceptor: usize, slot: u32, gn: u32) {
+             let wake = inner(|r| {
+                 let c = &mut r.conns[slot as usize];
+                 c.stream = true;
+-                c.flags = Some(flags);
++                c.rare().flags = Some(flags);
+                 r.stats.streams_accepted += 1;
+                 let a = &mut r.acceptors[acceptor];
+                 a.queue.push_back(stream);
+@@ -861,7 +861,8 @@ fn wake(py: Python<'_>, slot: u32, gn: u32, read: bool) {
+             return None;
+         }
+         let c = &r.conns[slot as usize];
+-        let (parked, event) = if read { (c.rd_waiting, &c.revent) } else { (c.wr_waiting, &c.wevent) };
++        let rare = c.rare.as_ref()?;
++        let (parked, event) = if read { (c.rd_waiting, &rare.revent) } else { (c.wr_waiting, &rare.wevent) };
+         event.as_ref().filter(|_| parked).map(|e| e.clone_ref(py))
+     });
+     if let Some(event) = event {
+diff --git c/src/uring/mod.rs w/src/uring/mod.rs
+index 9c10903..7e73047 100644
+--- c/src/uring/mod.rs
++++ w/src/uring/mod.rs
+@@ -254,6 +254,24 @@ struct Listener {
+     cancel_sent: bool,
+ }
+ 
++/// The parts of a connection that most requests of a callback connection never touch.
++#[derive(Default)]
++struct Rare {
++    //: receives that wait behind the one in `Inner::ready`, in order
++    later: Vec<(Cqe, Option<Py<PyBytes>>)>,
++    //: most bytes the next receive of a stream may take
++    want: u32,
++    //: received but not yet handed to a coroutine
++    ready: Option<Py<PyBytes>>,
++    //: sticky socket error, raised by every later recv and send_all
++    rerr: Option<i32>,
++    revent: Option<Py<Event>>,
++    wevent: Option<Py<Event>>,
++    flags: Option<Arc<StreamFlags>>,
++}
++
++//: two cache lines, which every request reads
++#[repr(align(64))]
+ #[derive(Default)]
+ struct Conn {
+     used: bool,
+@@ -268,9 +286,8 @@ struct Conn {
+     epoch: u32,
+     //: a receive has been submitted before
+     seen: bool,
+-    //: a completed receive waits in `Inner::ready`, and later ones of this connection wait here, in order
++    //: a completed receive waits in `Inner::ready`, and later ones of this connection wait in `Rare::later`
+     queued: bool,
+-    later: Vec<(Cqe, Option<Py<PyBytes>>)>,
+     cancel_sent: bool,
+     paused: bool,
+     eof: bool,
+@@ -297,18 +314,18 @@ struct Conn {
+     rd_waiting: bool,
+     //: a coroutine is parked in send_all, above the high water mark
+     wr_waiting: bool,
+-    //: most bytes the next receive may take
+-    want: u32,
+-    //: received but not yet handed to a coroutine
+-    ready: Option<Py<PyBytes>>,
+-    //: sticky socket error, raised by every later recv and send_all
+-    rerr: Option<i32>,
+-    revent: Option<Py<Event>>,
+-    wevent: Option<Py<Event>>,
+-    flags: Option<Arc<StreamFlags>>,
++    rare: Option<Box<Rare>>,
+     //: set while the peer is silent and nothing is queued (only with an idle timeout)
+     idle_since: Option<Instant>,
+ }
++#[cfg(target_pointer_width = "64")]
++const _: () = assert!(size_of::<Conn>() == 128);
++
++impl Conn {
++    fn rare(&mut self) -> &mut Rare {
++        self.rare.get_or_insert_default()
++    }
++}
+ 
+ /// The parts of a stream's state that its handle must still answer after the slot is reused.
+ #[derive(Default)]
+@@ -598,7 +615,7 @@ impl Inner {
+             flags: SQE_BUFFER_SELECT | fixed,
+             ioprio: first | if multishot && !c.stream { RECV_MULTISHOT } else { 0 },
+             fd: c.fd,
+-            len: if c.stream { c.want } else { 0 },
++            len: if c.stream { c.rare().want } else { 0 },
+             user_data: tag(T_RECV, c.gn, slot),
+             buf_group: BGID,
+             ..Default::default()
+@@ -702,8 +719,9 @@ impl Inner {
+         c.qbytes = 0;
+         let gn = c.gn;
+         if c.stream {
+-            if c.rerr.is_none() {
+-                c.rerr = errno;
++            let rare = c.rare();
++            if rare.rerr.is_none() {
++                rare.rerr = errno;
+             }
+             self.notes.push((slot, gn, Note::WakeRead));
+             self.notes.push((slot, gn, Note::WakeWrite));
+@@ -784,11 +802,11 @@ impl Inner {
+         while let Some(b) = c.q.pop_front() {
+             self.graveyard.push(b.into_any());
+         }
+-        for o in [c.ready.take().map(Py::into_any), c.revent.take().map(Py::into_any), c.wevent.take().map(Py::into_any)]
+-            .into_iter()
+-            .flatten()
+-        {
+-            self.graveyard.push(o);
++        if let Some(rare) = c.rare.take() {
++            let Rare { later, ready, revent, wevent, .. } = *rare;
++            let bytes = later.into_iter().filter_map(|(_, data)| data).chain(ready).map(Py::into_any);
++            let events = revent.into_iter().chain(wevent).map(Py::into_any);
++            self.graveyard.extend(bytes.chain(events));
+         }
+         let gn = c.gn.wrapping_add(1) & 0xFF_FFFF;
+         *c = Conn {
+@@ -1016,7 +1034,7 @@ impl Inner {
+                 && c.idle_since.is_some_and(|t| now.saturating_duration_since(t) >= timeout);
+             if expired {
+                 c.idle_since = None;
+-                if let Some(f) = &c.flags {
++                if let Some(f) = c.rare.as_ref().and_then(|rare| rare.flags.as_ref()) {
+                     f.timed_out.store(true, Ordering::Release);
+                 }
+                 self.stats.idle_closed += 1;
+@@ -1067,7 +1085,7 @@ impl Inner {
+         }
+         let c = &mut self.conns[slot as usize];
+         if c.queued {
+-            c.later.push((cqe, data));
++            c.rare().later.push((cqe, data));
+         } else {
+             c.queued = true;
+             self.ready.push_back((cqe, ring, Instant::now(), data));
+@@ -1091,7 +1109,8 @@ impl Inner {
+         }
+         let c = &mut self.conns[slot as usize];
+         c.queued = false;
+-        Some((cqe, ring, data, std::mem::take(&mut c.later)))
++        let later = c.rare.as_mut().map(|rare| std::mem::take(&mut rare.later)).unwrap_or_default();
++        Some((cqe, ring, data, later))
+     }
+ 
+     fn next_slot(&mut self) -> Option<u32> {
+diff --git c/src/uring/stream.rs w/src/uring/stream.rs
+index 337c8c5..ee0d52a 100644
+--- c/src/uring/stream.rs
++++ w/src/uring/stream.rs
+@@ -178,7 +178,7 @@ impl RecvWait {
+             }
+             c.rd_waiting = false;
+             c.idle_since = None;
+-            if let Some(b) = c.ready.take() {
++            if let Some(b) = c.rare().ready.take() {
+                 let have = b.bind(py).as_bytes().len();
+                 if have <= size {
+                     return Ok(Rd::Data(b));
+@@ -188,11 +188,11 @@ impl RecvWait {
+                     let all = b.bind(py).as_bytes();
+                     (PyBytes::new(py, &all[..size]).unbind(), PyBytes::new(py, &all[size..]).unbind())
+                 };
+-                c.ready = Some(rest);
++                c.rare().ready = Some(rest);
+                 r.graveyard.push(b.into_any());
+                 return Ok(Rd::Data(head));
+             }
+-            if let Some(e) = c.rerr {
++            if let Some(e) = c.rare().rerr {
+                 return Ok(Rd::Err(e));
+             }
+             if c.eof || c.dead {
+@@ -202,13 +202,13 @@ impl RecvWait {
+                 return Ok(Rd::Closed);
+             }
+             c.rd_waiting = true;
+-            c.want = self.size;
++            c.rare().want = self.size;
+             c.idle_since = idle;
+-            let event = match &c.revent {
++            let event = match &c.rare().revent {
+                 Some(e) => e.clone_ref(py),
+                 None => {
+                     let e = Py::new(py, Event::new())?;
+-                    c.revent = Some(e.clone_ref(py));
++                    c.rare().revent = Some(e.clone_ref(py));
+                     e
+                 }
+             };
+@@ -308,7 +308,7 @@ impl SendWait {
+                 return Err(PyRuntimeError::new_err("another write is in progress"));
+             }
+             c.wr_waiting = false;
+-            if let Some(e) = c.rerr {
++            if let Some(e) = c.rare().rerr {
+                 return Ok(Wr::Err(e));
+             }
+             if c.dead {
+@@ -332,11 +332,11 @@ impl SendWait {
+                 return Ok(Wr::Done);
+             }
+             c.wr_waiting = true;
+-            let event = match &c.wevent {
++            let event = match &c.rare().wevent {
+                 Some(e) => e.clone_ref(py),
+                 None => {
+                     let e = Py::new(py, Event::new())?;
+-                    c.wevent = Some(e.clone_ref(py));
++                    c.rare().wevent = Some(e.clone_ref(py));
+                     e
+                 }
+             };

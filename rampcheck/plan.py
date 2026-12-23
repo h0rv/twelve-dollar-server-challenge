@@ -45,8 +45,11 @@ def machines(count, name, *arms, base=None, shape="quick"):
     return [cost(f"{name} {n + 1}", *(arms if n % 2 == 0 else arms[::-1]), base=base, shape=shape) for n in range(count)]
 
 
-#: which shape shows what longer tests have shown, that the new version needs less CPU time than v5?
-jobs = [job for shape in ("quick", "quickbusy", "full", "fullbusy") for job in machines(3, shape, "lab:v5", shape=shape)]
+KERNEL2 = built("kernel+kernel2")
+jobs = [
+    *machines(3, "code", f"{KERNEL2}+hugetext", f"{KERNEL2}+plaincall", base=KERNEL2),
+    *machines(2, "record", built("kernel+kernel2+kernel2-layout"), base=KERNEL2),
+]
 HERE = Path(__file__).parent
 ENTRY = HERE.parent / "submissions/python-goroutines-iouring-v5-h0rv"
 #: the files that each word of a build's name uses, so that a build is made again only when one of them changes

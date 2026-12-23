@@ -52,7 +52,7 @@ for arm in "${order%%,*}" ${order//,/ }; do
     if (( burn )); then systemctl stop "burn-$round" || :; fi
     python3 "$here/cost.py" report "$arm" "/tmp/cpu-$round" "/tmp/users-$round" | tee "/tmp/cost-$round" | if (( round )); then cat; else sed "s/^COST/WARM/"; fi
     if [[ $round == 0 && $shape == *busy ]]; then burn=$(sed -n "s/.* busy=\([0-9]*\).*/\1/p" /tmp/cost-0); burn=$((burn < 97 ? 97 - burn : 0)); echo "BURN $burn"; fi
-    grep -E 'Traceback|Error|tonio: .*failed' "/tmp/server-$round" || :
+    grep -E 'Traceback|Error|tonio: .*failed|hugetext' "/tmp/server-$round" || :
     systemctl stop "$unit" || :
     round=$((round + 1)); sleep 1
 done

@@ -154,5 +154,42 @@ PYTHON_WORDS = {
         ),
         ("return self.write(result) if isinstance", "return self.submit(result) if isinstance"),
     ],
+    # A create binds its time and builds its reply here. RETURNING goes through a temporary table inside SQLite.
+    "noreturning": [
+        (
+            'CREATE = """INSERT INTO posts(user_id,body) VALUES(?,?) RETURNING\n'
+            "    json_object('post',json_object('id',id,'body',body,'created_at',created_at,\n"
+            "                'author',?,'like_count',0))\"\"\"\n",
+            'CREATE = "INSERT INTO posts(user_id,body,created_at) VALUES(?,?,?)"\n'
+            "quote = json.JSONEncoder(ensure_ascii=False).encode\n",
+        ),
+        (
+            "def write(db: btreedb.Connection, command: NewPost | Like) -> Reply:\n",
+            "def timestamp() -> str:\n"
+            '    """The time now in the format of the schema\'s own default."""\n'
+            "    seconds, rest = divmod(time.time_ns() // 1_000_000, 1000)\n"
+            '    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(seconds)) + f".{rest:03d}Z"\n'
+            "\n\n"
+            "def write(db: btreedb.Connection, command: NewPost | Like, now: str) -> Reply:\n",
+        ),
+        (
+            "        (row,) = db.execute(CREATE, (user.uid, body, user.name))\n"
+            "        return CREATED, row[0]\n",
+            "        # Encoded before the insert, so text that is not valid UTF-8 never leaves a post behind.\n"
+            "        rest = (\n"
+            "            f'\"body\":{quote(body)},\"created_at\":\"{now}\",'\n"
+            "            f'\"author\":{quote(user.name)},\"like_count\":0}}}}'\n"
+            "        ).encode()\n"
+            "        db.execute(CREATE, (user.uid, body, now))\n"
+            '        ((post,),) = db.execute("SELECT last_insert_rowid()")\n'
+            "        return CREATED, b'{\"post\":{\"id\":%d,%s' % (post, rest)\n",
+        ),
+        (
+            "        staged: list[Reply] = []\n",
+            "        staged: list[Reply] = []\n"
+            "        now = timestamp()\n",
+        ),
+        ("staged.append(write(db, command))", "staged.append(write(db, command, now))"),
+    ],
 }
 PYTHON_WORDS["python"] = [change for word in ("mac", "scan", "token", "digits") for change in PYTHON_WORDS[word]]

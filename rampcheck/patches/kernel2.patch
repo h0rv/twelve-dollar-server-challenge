@@ -1,0 +1,324 @@
+diff --git c/src/uring/api.rs w/src/uring/api.rs
+index 7c844d9..e2a754e 100644
+--- c/src/uring/api.rs
++++ w/src/uring/api.rs
+@@ -232,6 +232,9 @@ impl Uring {
+         })?;
+         let slots = max_connections + headroom;
+         let lab = Lab::read();
++        if lab.hugetext {
++            hugetext::run();
++        }
+         let (buffers, buffer_size) = lab.bufs.unwrap_or((buffers, buffer_size));
+         let (table, nrings) = if direct {
+             if !defer_taskrun {
+diff --git c/src/uring/driver.rs w/src/uring/driver.rs
+index c555116..ca122de 100644
+--- c/src/uring/driver.rs
++++ w/src/uring/driver.rs
+@@ -34,6 +34,28 @@ fn call_one(py: Python<'_>, f: &Py<PyAny>, arg: *mut ffi::PyObject) -> PyResult<
+     Ok(())
+ }
+ 
++/// Call the function of a method with its object, which saves the bound method.
++fn call_plain(py: Python<'_>, f: &Py<PyAny>, proto: &Py<PyAny>, arg: *mut ffi::PyObject) -> PyResult<()> {
++    let args = [proto.as_ptr(), arg];
++    // SAFETY: all pointers are live objects. The call borrows them and returns a new reference.
++    unsafe {
++        let res = ffi::PyObject_Vectorcall(f.as_ptr(), args.as_ptr(), args.len(), std::ptr::null_mut());
++        if res.is_null() {
++            return Err(PyErr::fetch(py));
++        }
++        ffi::Py_DECREF(res);
++    }
++    Ok(())
++}
++
++/// The function behind a bound method of `proto`. `None` for any other callable.
++fn plain_function(method: &Bound<'_, PyAny>, proto: &Bound<'_, PyAny>) -> Option<Py<PyAny>> {
++    if !method.getattr("__self__").is_ok_and(|owner| owner.is(proto)) {
++        return None;
++    }
++    method.getattr("__func__").ok().map(Bound::unbind)
++}
++
+ /// One loop-turn wait. Submits everything queued, waits for completions up to `timeout`
+ /// (`None` waits without limit), runs their handlers and reports whether the runtime's
+ /// epoll descriptor needs a nonblocking drain.
+@@ -472,9 +494,16 @@ fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32, ring: usize, data: Op
+             if delivered {
+                 return finish_recv(slot, gn, more, res);
+             }
+-            let f = inner(|r| r.conns[slot as usize].data_fn.as_ref().map(|f| f.clone_ref(py)));
+-            if let Some(f) = f
+-                && let Err(err) = call_one(py, &f, bytes.as_ptr())
++            let f = inner(|r| {
++                let c = &r.conns[slot as usize];
++                let proto = c.proto.as_ref().filter(|_| c.plain).map(|p| p.clone_ref(py));
++                c.data_fn.as_ref().map(|f| (f.clone_ref(py), proto))
++            });
++            if let Some((f, proto)) = f
++                && let Err(err) = match &proto {
++                    Some(proto) => call_plain(py, &f, proto, bytes.as_ptr()),
++                    None => call_one(py, &f, bytes.as_ptr()),
++                }
+             {
+                 report(py, err);
+                 inner(|r| r.lose(slot, None));
+@@ -701,16 +730,20 @@ fn new_connection(py: Python<'_>, li: u32, fd: RawFd, ring: usize) {
+             return;
+         }
+     };
++    let plaincall = inner(|r| r.cfg.lab.plaincall);
+     let proto = (|| {
+         let proto = factory.bind(py).call1((&transport,))?;
+         let data_fn = proto.getattr("data_received")?;
+-        Ok::<_, PyErr>((proto.unbind(), data_fn.unbind()))
++        let plain = if plaincall { plain_function(&data_fn, &proto) } else { None };
++        let is_plain = plain.is_some();
++        Ok::<_, PyErr>((proto.unbind(), plain.unwrap_or_else(|| data_fn.unbind()), is_plain))
+     })();
+     match proto {
+-        Ok((proto, data_fn)) => inner(|r| {
++        Ok((proto, data_fn, plain)) => inner(|r| {
+             let c = &mut r.conns[slot as usize];
+             c.proto = Some(proto);
+             c.data_fn = Some(data_fn);
++            c.plain = plain;
+             c.transport = Some(transport);
+             r.arm_recv(slot);
+         }),
+diff --git c/src/uring/hugetext.rs w/src/uring/hugetext.rs
+new file mode 100644
+index 0000000..5dd49c0
+--- /dev/null
++++ w/src/uring/hugetext.rs
+@@ -0,0 +1,178 @@
++//! Moves the program's own code onto 2 MB pages, so that running it needs few entries in the
++//! processor's table of address translations. Only for the lab word `hugetext`.
++//!
++//! The code is copied into anonymous memory, which becomes readable and executable only after
++//! the copy, when it is no longer writable. One `mremap` then puts it in the place of the
++//! original. The kernel does that under the lock that page faults take, so other threads can
++//! keep running the code. The bytes and the addresses stay the same.
++use std::{
++    fs::{self, File},
++    io,
++    os::{fd::AsRawFd, unix::fs::FileExt},
++    ptr,
++};
++
++const HUGE: usize = 2 << 20;
++const PAGE: usize = 4096;
++
++/// The whole 2 MB blocks inside one executable mapping of a file.
++struct Block {
++    start: usize,
++    len: usize,
++    path: String,
++    offset: u64,
++}
++
++impl Block {
++    /// Read one line of /proc/self/maps: range, permissions, offset, device, inode, path.
++    fn parse(line: &str) -> Option<Self> {
++        let mut words = line.split_ascii_whitespace();
++        let (range, perms, offset) = (words.next()?, words.next()?, words.next()?);
++        let path = &line[line.find('/')?..];
++        let name = path.rsplit('/').next()?;
++        let ours = ["python", "libpython", "_tonio.", "btreedb."].iter().any(|p| name.starts_with(p));
++        if perms != "r-xp" || !ours {
++            return None;
++        }
++        let (from, to) = range.split_once('-')?;
++        let (from, to) = (usize::from_str_radix(from, 16).ok()?, usize::from_str_radix(to, 16).ok()?);
++        let start = from.next_multiple_of(HUGE);
++        let len = to.checked_sub(start)? / HUGE * HUGE;
++        (len > 0).then_some(Self {
++            start,
++            len,
++            path: path.to_owned(),
++            offset: u64::from_str_radix(offset, 16).ok()? + (start - from) as u64,
++        })
++    }
++
++    fn relocate(&self) -> io::Result<()> {
++        //: the file must still hold this code, because it is what a failed move is repaired from
++        let file = File::open(&self.path)?;
++        let mut probe = [0u8; PAGE];
++        file.read_exact_at(&mut probe, self.offset)?;
++        // SAFETY: the kernel listed this range as readable, and running code is never unmapped.
++        if unsafe { std::slice::from_raw_parts(self.start as *const u8, PAGE) } != &probe[..] {
++            return Err(io::Error::other("the file on disk is not the code in memory"));
++        }
++        let copy = anonymous(self.len)?;
++        let result = self.replace(copy, &file);
++        if result.is_err() {
++            // SAFETY: the copy was not moved, so this range still belongs to this call.
++            unsafe { libc::munmap(copy, self.len) };
++        }
++        result
++    }
++
++    fn replace(&self, copy: *mut libc::c_void, file: &File) -> io::Result<()> {
++        // SAFETY: copy is a private writable range of len bytes that nothing else uses.
++        unsafe {
++            check(libc::madvise(copy, self.len, libc::MADV_HUGEPAGE))?;
++            ptr::copy_nonoverlapping(self.start as *const u8, copy.cast::<u8>(), self.len);
++            check(libc::mprotect(copy, self.len, libc::PROT_READ | libc::PROT_EXEC))?;
++        }
++        let start = self.start as *mut libc::c_void;
++        // SAFETY: the copy holds the same bytes as the range that it replaces, with the same permissions.
++        let moved = unsafe { libc::mremap(copy, self.len, self.len, libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED, start) };
++        if moved != libc::MAP_FAILED {
++            return Ok(());
++        }
++        let err = io::Error::last_os_error();
++        //: a move that fails late has already unmapped the original
++        // SAFETY: this maps the same bytes of the same file where they were.
++        let back = unsafe {
++            libc::mmap(
++                start,
++                self.len,
++                libc::PROT_READ | libc::PROT_EXEC,
++                libc::MAP_PRIVATE | libc::MAP_FIXED,
++                file.as_raw_fd(),
++                self.offset as libc::off_t,
++            )
++        };
++        if back == libc::MAP_FAILED {
++            std::process::abort();
++        }
++        Err(err)
++    }
++}
++
++fn check(rc: libc::c_int) -> io::Result<()> {
++    if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
++}
++
++/// A private writable range that starts on a 2 MB boundary.
++fn anonymous(len: usize) -> io::Result<*mut libc::c_void> {
++    let all = len + HUGE;
++    // SAFETY: a new anonymous mapping, checked below. The parts cut off belong to it and are unused.
++    unsafe {
++        let area = libc::mmap(
++            ptr::null_mut(),
++            all,
++            libc::PROT_READ | libc::PROT_WRITE,
++            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++            -1,
++            0,
++        );
++        if area == libc::MAP_FAILED {
++            return Err(io::Error::last_os_error());
++        }
++        let from = area as usize;
++        let at = from.next_multiple_of(HUGE);
++        if at > from {
++            libc::munmap(area, at - from);
++        }
++        if from + all > at + len {
++            libc::munmap((at + len) as *mut libc::c_void, from + all - at - len);
++        }
++        Ok(at as *mut libc::c_void)
++    }
++}
++
++/// Kilobytes of the moved code that the kernel really keeps on 2 MB pages.
++fn on_huge_pages(moved: &[Block]) -> usize {
++    let mut inside = false;
++    let mut kb = 0;
++    for line in fs::read_to_string("/proc/self/smaps").unwrap_or_default().lines() {
++        if let Some((from, _)) = line.split_once('-')
++            && let Ok(from) = usize::from_str_radix(from, 16)
++        {
++            inside = moved.iter().any(|b| (b.start..b.start + b.len).contains(&from));
++        } else if inside && let Some(size) = line.strip_prefix("AnonHugePages:") {
++            kb += size.trim().trim_end_matches(" kB").parse::<usize>().unwrap_or(0);
++        }
++    }
++    kb
++}
++
++fn relocate_all() -> (Vec<Block>, Option<io::Error>) {
++    let mut moved = Vec::new();
++    //: the copy is exact only where the processor keeps its instruction cache in step with memory
++    if cfg!(not(target_arch = "x86_64")) {
++        return (moved, Some(io::Error::other("only for x86-64")));
++    }
++    let setting = fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled").unwrap_or_default();
++    if setting.contains("[never]") {
++        return (moved, Some(io::Error::other("huge pages are off")));
++    }
++    let maps = match fs::read_to_string("/proc/self/maps") {
++        Ok(maps) => maps,
++        Err(err) => return (moved, Some(err)),
++    };
++    let mut failed = None;
++    for block in maps.lines().filter_map(Block::parse) {
++        match block.relocate() {
++            Ok(()) => moved.push(block),
++            Err(err) => failed = Some(err),
++        }
++    }
++    (moved, failed)
++}
++
++pub(super) fn run() {
++    let (moved, failed) = relocate_all();
++    let mb = moved.iter().map(|b| b.len).sum::<usize>() >> 20;
++    let huge = on_huge_pages(&moved) >> 10;
++    let note = failed.map(|err| format!(", not all: {err}")).unwrap_or_default();
++    eprintln!("tonio: hugetext moved {mb} MB of code, {huge} MB of it on huge pages{note}");
++}
+diff --git c/src/uring/mod.rs w/src/uring/mod.rs
+index 8fc489d..9c10903 100644
+--- c/src/uring/mod.rs
++++ w/src/uring/mod.rs
+@@ -116,6 +116,10 @@ struct Lab {
+     flush: u32,
+     //: load the connection records of the next completions into the cache early
+     prefetch: bool,
++    //: move the program's code onto huge pages when the first ring opens
++    hugetext: bool,
++    //: keep the function behind `data_received` instead of a bound method for every connection
++    plaincall: bool,
+ }
+ 
+ impl Lab {
+@@ -138,6 +142,8 @@ impl Lab {
+                 "flush32" => lab.flush = 32,
+                 "flush8" => lab.flush = 8,
+                 "prefetch" => lab.prefetch = true,
++                "hugetext" => lab.hugetext = true,
++                "plaincall" => lab.plaincall = true,
+                 _ => {}
+             }
+         }
+@@ -282,6 +288,8 @@ struct Conn {
+     q: send_queue::SendQueue<Py<PyBytes>>,
+     proto: Option<Py<PyAny>>,
+     data_fn: Option<Py<PyAny>>,
++    //: `data_fn` is a plain function that takes `proto` as its first argument
++    plain: bool,
+     transport: Option<Py<Transport>>,
+     //: stream mode: a coroutine reads and writes, nothing is called back
+     stream: bool,
+@@ -547,7 +555,7 @@ impl Inner {
+             load_early(std::ptr::from_ref(c).cast::<u8>(), size_of::<Conn>());
+         }
+         if let Some(c) = batch.get(i + 4).and_then(|cqe| self.conn_of(cqe)) {
+-            if let Some(f) = &c.data_fn {
++            if let Some(f) = if c.plain { &c.proto } else { &c.data_fn } {
+                 load_early(f.as_ptr().cast::<u8>(), 64);
+             }
+             if let Some(b) = c.q.front() {
+@@ -1131,6 +1139,7 @@ impl Inner {
+ 
+ mod api;
+ mod driver;
++mod hugetext;
+ mod stream;
+ use crate::events::Event;
+ use api::Transport;
