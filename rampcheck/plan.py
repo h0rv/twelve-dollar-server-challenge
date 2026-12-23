@@ -51,9 +51,15 @@ PYTHON = "python+later"
 READS = "btpin+bttail+btcopy+btdirect+btrekey"
 CODE = "hugetext+plaincall+prefetch"
 #: the full shape showed the same gap between v5 and the new version on every machine, in the ramp and in the hold
-CONNECT = built("kernel+kernel2+kernel3")
-NOPOLL = CONNECT.replace("+pollfirst", "")
-jobs = machines(4, "accept", NOPOLL, f"{NOPOLL}+count", f"{NOPOLL}+count+late+classcall", base=CONNECT, shape="full")
+TOGETHER = f"{ALL}+{PYTHON}+{READS}+{CODE}"
+jobs = [
+    #: the official final: a 60 s ramp and a 5 minute hold, at the load where v5 is close to failing at 240,000
+    {
+        "name": f"final {n}", "order": f"{ALL}@260000,{TOGETHER}@270000,{TOGETHER}@280000,{TOGETHER}@290000",
+        "users": 240000, "hold": 300, "target": 99, "profile": 0, "climb": 0, "cap": "1750M", "fresh": 0,
+    }
+    for n in range(1, 11)
+]
 HERE = Path(__file__).parent
 ENTRY = HERE.parent / "submissions/python-goroutines-iouring-v5-h0rv"
 #: the files that each word of a build's name uses, so that a build is made again only when one of them changes
