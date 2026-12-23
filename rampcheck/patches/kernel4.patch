@@ -1,0 +1,1198 @@
+diff --git c/src/http.rs i/src/http.rs
+index 20622fc..5c68bb9 100644
+--- c/src/http.rs
++++ i/src/http.rs
+@@ -79,13 +79,16 @@ pub struct Head {
+     #[pyo3(get)]
+     target: Py<PyBytes>,
+     #[pyo3(get)]
+-    minor_version: u8,
++    pub(crate) minor_version: u8,
+     #[pyo3(get)]
+-    keep_alive: bool,
++    pub(crate) keep_alive: bool,
+     #[pyo3(get)]
+-    content_length: Option<u64>,
++    pub(crate) content_length: Option<u64>,
+     #[pyo3(get)]
+-    size: usize,
++    pub(crate) size: usize,
++    // A transfer-encoding header was present. Only the io_uring driver asks.
++    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
++    pub(crate) chunked: bool,
+     #[pyo3(get)]
+     headers: Py<PyTuple>,
+     #[pyo3(get)]
+@@ -172,6 +175,10 @@ impl HeadParser {
+         let Some(data) = buf.as_bytes().get(start..) else {
+             return Err(PyValueError::new_err("start is past the end of buf"));
+         };
++        self.read_slice(py, data)
++    }
++
++    pub(crate) fn read_slice(&self, py: Python<'_>, data: &[u8]) -> PyResult<Option<Head>> {
+         let mut storage = [const { MaybeUninit::<Header<'_>>::uninit() }; MAX_HEADERS];
+         let mut request = Request::new(&mut []);
+         let size = match request.parse_with_uninit_headers(data, &mut storage[..self.max_headers]) {
+@@ -279,6 +286,7 @@ impl HeadParser {
+             keep_alive: !close && (minor_version == 1 || keep),
+             content_length,
+             size,
++            chunked: transfer_coding,
+             headers: values.unbind(),
+             all_headers,
+             query_at: target.iter().position(|&b| b == b'?'),
+diff --git c/src/uring/api.rs i/src/uring/api.rs
+index 7570006..2c0f6ea 100644
+--- c/src/uring/api.rs
++++ i/src/uring/api.rs
+@@ -1,8 +1,71 @@
+ //! The Python surface: `Uring`, `Transport` and `UringServer`. Every object is a handle into
+ //! state that lives on the runtime thread, so none of them holds data of its own.
+ use super::*;
++use crate::http::HeadParser;
+ use stream::UringAcceptor;
+ 
++/// One HTTP/1 response as the bytes that go out.
++pub(super) fn frame<'py>(
++    py: Python<'py>,
++    status: &Bound<'_, PyBytes>,
++    payload: &Bound<'_, PyBytes>,
++    close: bool,
++) -> PyResult<Bound<'py, PyBytes>> {
++    let (status, body) = (status.as_bytes(), payload.as_bytes());
++    let mut decimal = [0u8; 20];
++    let mut n = body.len();
++    let mut at = decimal.len();
++    loop {
++        at -= 1;
++        decimal[at] = b'0' + (n % 10) as u8;
++        n /= 10;
++        if n == 0 {
++            break;
++        }
++    }
++    let tail: &[u8] = if close { b"\r\nConnection: close\r\n\r\n" } else { b"\r\n\r\n" };
++    let parts = [status, b"\r\nContent-Length: ", &decimal[at..], tail, body];
++    let size = parts.iter().try_fold(0usize, |sum, part| sum.checked_add(part.len()));
++    let size = size
++        .filter(|&n| n <= isize::MAX as usize)
++        .ok_or_else(|| PyValueError::new_err("HTTP response too large"))?;
++    PyBytes::new_with(py, size, |out| {
++        let mut start = 0;
++        for part in parts {
++            out[start..start + part.len()].copy_from_slice(part);
++            start += part.len();
++        }
++        Ok(())
++    })
++}
++
++/// Queue bytes on a connection. They are dropped if it is closing or gone.
++pub(super) fn queue(slot: u32, gn: u32, data: Py<PyBytes>) -> PyResult<()> {
++    // SAFETY: data is a live bytes object.
++    let len = unsafe { ffi::PyBytes_Size(data.as_ptr()) as usize };
++    if len == 0 {
++        return Ok(());
++    }
++    with(|r| {
++        if !r.conn_live(slot, gn) {
++            return;
++        }
++        let high = r.cfg.high_water;
++        let c = &mut r.conns[slot as usize];
++        if c.closing || c.dead {
++            return;
++        }
++        c.q.push_back(data);
++        c.qbytes += len;
++        let pause = c.qbytes > high && !c.paused_writes;
++        if pause {
++            c.paused_writes = true;
++            r.notes.push((slot, gn, Note::PauseWriting));
++        }
++        r.pump_send(slot);
++    })
++}
++
+ /// The write side of one accepted connection. Valid only on the runtime thread.
+ #[pyclass(frozen, module = "tonio._tonio")]
+ pub(crate) struct Transport {
+@@ -14,30 +77,8 @@ pub(crate) struct Transport {
+ impl Transport {
+     /// Queue bytes for sending. The entry is submitted at the end of the loop turn.
+     /// Writes after close are dropped, as in asyncio.
+-    fn write(&self, data: &Bound<'_, PyBytes>) -> PyResult<()> {
+-        let len = data.as_bytes().len();
+-        if len == 0 {
+-            return Ok(());
+-        }
+-        let data = data.clone().unbind();
+-        with(|r| {
+-            if !r.conn_live(self.slot, self.gn) {
+-                return;
+-            }
+-            let high = r.cfg.high_water;
+-            let c = &mut r.conns[self.slot as usize];
+-            if c.closing || c.dead {
+-                return;
+-            }
+-            c.q.push_back(data);
+-            c.qbytes += len;
+-            let pause = c.qbytes > high && !c.paused_writes;
+-            if pause {
+-                c.paused_writes = true;
+-                r.notes.push((self.slot, self.gn, Note::PauseWriting));
+-            }
+-            r.pump_send(self.slot);
+-        })
++    fn write(&self, data: Py<PyBytes>) -> PyResult<()> {
++        queue(self.slot, self.gn, data)
+     }
+ 
+     /// Queue one HTTP/1 response. The caller supplies the status line and headers without
+@@ -49,32 +90,7 @@ impl Transport {
+         payload: &Bound<'_, PyBytes>,
+         close: bool,
+     ) -> PyResult<()> {
+-        let (status, body) = (status.as_bytes(), payload.as_bytes());
+-        let mut decimal = [0u8; 20];
+-        let mut n = body.len();
+-        let mut at = decimal.len();
+-        loop {
+-            at -= 1;
+-            decimal[at] = b'0' + (n % 10) as u8;
+-            n /= 10;
+-            if n == 0 {
+-                break;
+-            }
+-        }
+-        let tail: &[u8] = if close { b"\r\nConnection: close\r\n\r\n" } else { b"\r\n\r\n" };
+-        let parts = [status, b"\r\nContent-Length: ", &decimal[at..], tail, body];
+-        let size = parts.iter().try_fold(0usize, |sum, part| sum.checked_add(part.len()));
+-        let size = size.filter(|&n| n <= isize::MAX as usize)
+-            .ok_or_else(|| PyValueError::new_err("HTTP response too large"))?;
+-        let frame = PyBytes::new_with(py, size, |out| {
+-            let mut start = 0;
+-            for part in parts {
+-                out[start..start + part.len()].copy_from_slice(part);
+-                start += part.len();
+-            }
+-            Ok(())
+-        })?;
+-        self.write(&frame)
++        queue(self.slot, self.gn, frame(py, status, payload, close)?.unbind())
+     }
+ 
+     /// Send what is queued, then close. Reading stops at once.
+@@ -332,6 +348,7 @@ impl Uring {
+             epoch: 0,
+             renew_at: None,
+             class: None,
++            https: Vec::new(),
+             stats: Stats::default(),
+         });
+         inner.arm_mio();
+@@ -343,41 +360,33 @@ impl Uring {
+     /// Accept on already listening sockets. `factory(transport)` returns the protocol.
+     fn serve(&self, sockets: &Bound<'_, PyAny>, factory: Py<PyAny>) -> PyResult<UringServer> {
+         let py = sockets.py();
+-        let mut listeners = Vec::new();
+-        for sock in sockets.try_iter()? {
+-            let sock = sock?;
+-            let fd: RawFd = sock.call_method0("fileno")?.extract()?;
+-            listeners.push(Listener {
+-                fd,
+-                _sock: sock.unbind(),
+-                kind: Kind::Proto(factory.clone_ref(py)),
+-                wanted: true,
+-                closed: false,
+-                inflight: 0,
+-                per_ring: Vec::new(),
+-                multi: false,
+-                cancel_sent: false,
+-                waiting: 0,
+-            });
+-        }
+-        with(|r| {
+-            let nrings = r.rings.len();
+-            for l in &mut listeners {
+-                l.per_ring = vec![0; nrings];
+-            }
+-            let total = (r.listeners.len() + listeners.len()) as u32 * r.cfg.accept_depth;
+-            let headroom = r.cfg.slots - r.cfg.max_connections;
+-            if total > headroom {
+-                return Err(PyValueError::new_err(format!(
+-                    "listeners x accept_depth ({total}) must not exceed headroom ({headroom}): that many accepts can land after the cap is reached"
+-                )));
+-            }
+-            let first = r.listeners.len();
+-            let count = listeners.len();
+-            r.listeners.extend(listeners);
+-            r.sync_accepts();
+-            Ok(UringServer { first, count })
+-        })?
++        accept_on(sockets, || Kind::Proto(factory.clone_ref(py)))
++    }
++
++    /// Accept on already listening sockets and answer HTTP/1.1 requests. An ordinary request costs one
++    /// call, `handler(head, body)`, and its connection owns no Python object. The handler returns
++    /// `(status, payload)` as for `Transport.write_http`, or anything else, which goes to
++    /// `park(exchange, reply)`. Whoever then has the reply calls `exchange.answer(reply, close)`.
++    /// `adopt(transport, busy)` returns a protocol for a connection that needs more, with `busy` true
++    /// while a reply is pending. That protocol also needs `answer(reply, close)`. An exception from the
++    /// handler that is an instance of `expected` closes the connection without a traceback.
++    #[pyo3(signature = (sockets, *, parser, handler, adopt, park, expected))]
++    fn serve_http(
++        &self,
++        sockets: &Bound<'_, PyAny>,
++        parser: Py<HeadParser>,
++        handler: Py<PyAny>,
++        adopt: Py<PyAny>,
++        park: Py<PyAny>,
++        expected: Py<PyAny>,
++    ) -> PyResult<UringServer> {
++        let http = Rc::new(native::Http { parser, handler, adopt, park, expected });
++        let index = with(|r| {
++            let index = u8::try_from(r.https.len()).map_err(|_| PyValueError::new_err("too many HTTP servers on one ring"))?;
++            r.https.push(http.clone());
++            Ok::<_, PyErr>(index)
++        })??;
++        accept_on(sockets, || Kind::Http(index))
+     }
+ 
+     /// Accept on already listening sockets and hand each connection to a coroutine as a
+@@ -442,6 +451,45 @@ impl Uring {
+     }
+ }
+ 
++/// Start accepting on listening sockets whose connections all become `kind`.
++fn accept_on(sockets: &Bound<'_, PyAny>, kind: impl Fn() -> Kind) -> PyResult<UringServer> {
++    let mut listeners = Vec::new();
++    for sock in sockets.try_iter()? {
++        let sock = sock?;
++        let fd: RawFd = sock.call_method0("fileno")?.extract()?;
++        listeners.push(Listener {
++            fd,
++            _sock: sock.unbind(),
++            kind: kind(),
++            wanted: true,
++            closed: false,
++            inflight: 0,
++            per_ring: Vec::new(),
++            multi: false,
++            cancel_sent: false,
++            waiting: 0,
++        });
++    }
++    with(|r| {
++        let nrings = r.rings.len();
++        for l in &mut listeners {
++            l.per_ring = vec![0; nrings];
++        }
++        let total = (r.listeners.len() + listeners.len()) as u32 * r.cfg.accept_depth;
++        let headroom = r.cfg.slots - r.cfg.max_connections;
++        if total > headroom {
++            return Err(PyValueError::new_err(format!(
++                "listeners x accept_depth ({total}) must not exceed headroom ({headroom}): that many accepts can land after the cap is reached"
++            )));
++        }
++        let first = r.listeners.len();
++        let count = listeners.len();
++        r.listeners.extend(listeners);
++        r.sync_accepts();
++        Ok(UringServer { first, count })
++    })?
++}
++
+ /// The counters of the ring owned by the calling thread.
+ #[pyfunction]
+ pub(crate) fn ring_stats(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+@@ -474,6 +522,8 @@ fn collect_stats(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+         d.set_item("closed", s.closed)?;
+         d.set_item("enobufs", s.enobufs)?;
+         d.set_item("flushes", s.flushes)?;
++        d.set_item("http_direct", s.http_direct)?;
++        d.set_item("http_adopted", s.http_adopted)?;
+         d.set_item("send_short", s.send_short)?;
+         d.set_item("overflow_turns", s.overflow_turns)?;
+         d.set_item("cq_overflow", overflow)?;
+@@ -533,6 +583,7 @@ pub(crate) fn init_pymodule(module: &Bound<'_, PyModule>) -> PyResult<()> {
+     module.add_function(wrap_pyfunction!(ring_stats, module)?)?;
+     module.add_class::<Transport>()?;
+     module.add_class::<UringServer>()?;
++    module.add_class::<native::HttpExchange>()?;
+     super::stream::init(module)?;
+     let _ = PyList::empty(module.py());
+     Ok(())
+diff --git c/src/uring/driver.rs i/src/uring/driver.rs
+index 589cbe3..71ead56 100644
+--- c/src/uring/driver.rs
++++ i/src/uring/driver.rs
+@@ -5,14 +5,14 @@ use raw::{enter_raw, submit_raw};
+ 
+ /// Run `f` on the ring state. Only the driver calls this, and never from inside another
+ /// `inner` call, so the borrow cannot fail.
+-fn inner<R>(f: impl FnOnce(&mut Inner) -> R) -> R {
++pub(super) fn inner<R>(f: impl FnOnce(&mut Inner) -> R) -> R {
+     RING.with(|cell| {
+         let mut guard = cell.try_borrow_mut().expect("io_uring state borrowed twice");
+         f(guard.as_mut().expect("io_uring state missing"))
+     })
+ }
+ 
+-fn report(py: Python<'_>, err: PyErr) {
++pub(super) fn report(py: Python<'_>, err: PyErr) {
+     inner(|r| r.stats.callback_errors += 1);
+     err.print(py);
+ }
+@@ -469,6 +469,25 @@ fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32, ring: usize, data: Op
+     match step {
+         Step::Skip => {}
+         Step::Data(ptr, len, bid) => {
++            if let Some((http, busy)) = inner(|r| r.http_of(slot)) {
++                inner(|r| {
++                    if r.cfg.idle_timeout.is_some() {
++                        r.conns[slot as usize].idle_since = Some(r.now);
++                    }
++                });
++                let raw = match &data {
++                    Some(data) => data.bind(py).as_bytes(),
++                    // SAFETY: the kernel filled len bytes and the buffer is not handed back yet.
++                    None => unsafe { std::slice::from_raw_parts(ptr, len) },
++                };
++                let done = !busy && http.serve(py, raw, slot, gn);
++                if done || !native::adopt(py, &http, slot, gn) {
++                    if data.is_none() {
++                        inner(|r| r.rings[ring].bufs.add(bid));
++                    }
++                    return finish_recv(slot, gn, more, res);
++                }
++            }
+             let bytes = match data {
+                 Some(data) => data.into_bound(py),
+                 None => {
+@@ -502,16 +521,20 @@ fn recv_done(py: Python<'_>, cqe: Cqe, slot: u32, gn: u32, ring: usize, data: Op
+             }
+             let factory = inner(|r| {
+                 let c = &mut r.conns[slot as usize];
+-                if std::mem::take(&mut c.late) { c.data_fn.take() } else { None }
++                if c.data_to != DataTo::Factory {
++                    return None;
++                }
++                c.data_to = DataTo::Method;
++                c.data_fn.take()
+             });
+             if let Some(factory) = factory
+-                && !(attach(py, &factory, slot, gn) && inner(|r| !r.conns[slot as usize].closing))
++                && !(attach(py, |t| factory.bind(py).call1((t,)), slot, gn) && inner(|r| !r.conns[slot as usize].closing))
+             {
+                 return finish_recv(slot, gn, more, res);
+             }
+             let f = inner(|r| {
+                 let c = &r.conns[slot as usize];
+-                let proto = c.proto.as_ref().filter(|_| c.plain).map(|p| p.clone_ref(py));
++                let proto = c.proto.as_ref().filter(|_| c.data_to == DataTo::Function).map(|p| p.clone_ref(py));
+                 c.data_fn.as_ref().map(|f| (f.clone_ref(py), proto))
+             });
+             if let Some((f, proto)) = f
+@@ -555,6 +578,12 @@ fn finish_recv(slot: u32, gn: u32, more: bool, res: i32) {
+ 
+ /// Returns true if the protocol wants to keep the half-closed connection.
+ fn eof_received(py: Python<'_>, slot: u32, gn: u32) -> bool {
++    //: a pending reply still goes out, and the protocol closes after it
++    if let Some((http, true)) = inner(|r| r.conn_live(slot, gn).then(|| r.http_of(slot)).flatten())
++        && !native::adopt(py, &http, slot, gn)
++    {
++        return true;
++    }
+     let proto = inner(|r| r.conn_live(slot, gn).then(|| r.conns[slot as usize].proto.as_ref().map(|p| p.clone_ref(py))).flatten());
+     let Some(proto) = proto else { return false };
+     let Ok(method) = proto.bind(py).getattr("eof_received") else {
+@@ -711,6 +740,7 @@ fn new_connection(py: Python<'_>, li: u32, fd: RawFd, ring: usize) {
+         let target = match &r.listeners[li as usize].kind {
+             Kind::Proto(f) => Target::Proto(f.clone_ref(py)),
+             Kind::Stream(a) => Target::Stream(*a),
++            Kind::Http(i) => Target::Http(*i),
+         };
+         Some((slot, gn, target))
+     });
+@@ -736,21 +766,34 @@ fn new_connection(py: Python<'_>, li: u32, fd: RawFd, ring: usize) {
+     let factory = match target {
+         Target::Proto(f) => f,
+         Target::Stream(a) => return new_stream(py, a, slot, gn),
++        Target::Http(i) => {
++            return inner(|r| {
++                let c = &mut r.conns[slot as usize];
++                c.data_to = DataTo::Http;
++                c.http = i;
++                r.arm_recv(slot);
++            });
++        }
+     };
+     if inner(|r| r.cfg.lab.late) {
+         inner(|r| {
+             let c = &mut r.conns[slot as usize];
+-            c.late = true;
++            c.data_to = DataTo::Factory;
+             c.data_fn = Some(factory);
+             r.arm_recv(slot);
+         });
+-    } else if attach(py, &factory, slot, gn) {
++    } else if attach(py, |t| factory.bind(py).call1((t,)), slot, gn) {
+         inner(|r| r.arm_recv(slot));
+     }
+ }
+ 
+ /// Make the transport and the protocol of a connection. On failure the connection is closed.
+-fn attach(py: Python<'_>, factory: &Py<PyAny>, slot: u32, gn: u32) -> bool {
++pub(super) fn attach<'py>(
++    py: Python<'py>,
++    make: impl FnOnce(&Py<Transport>) -> PyResult<Bound<'py, PyAny>>,
++    slot: u32,
++    gn: u32,
++) -> bool {
+     let transport = match Py::new(py, Transport { slot, gn }) {
+         Ok(t) => t,
+         Err(err) => {
+@@ -761,7 +804,7 @@ fn attach(py: Python<'_>, factory: &Py<PyAny>, slot: u32, gn: u32) -> bool {
+     };
+     let (plaincall, classcall) = inner(|r| (r.cfg.lab.plaincall, r.cfg.lab.classcall));
+     let proto = (|| {
+-        let proto = factory.bind(py).call1((&transport,))?;
++        let proto = make(&transport)?;
+         if classcall {
+             let class = proto.get_type();
+             let known = inner(|r| r.class.as_ref().filter(|(c, _)| class.is(c)).map(|(_, f)| f.clone_ref(py)));
+@@ -788,7 +831,7 @@ fn attach(py: Python<'_>, factory: &Py<PyAny>, slot: u32, gn: u32) -> bool {
+                 let c = &mut r.conns[slot as usize];
+                 c.proto = Some(proto);
+                 c.data_fn = Some(data_fn);
+-                c.plain = plain;
++                c.data_to = if plain { DataTo::Function } else { DataTo::Method };
+                 c.transport = Some(transport);
+             });
+             true
+@@ -804,6 +847,7 @@ fn attach(py: Python<'_>, factory: &Py<PyAny>, slot: u32, gn: u32) -> bool {
+ enum Target {
+     Proto(Py<PyAny>),
+     Stream(usize),
++    Http(u8),
+ }
+ 
+ /// Hand a new connection to the coroutine that accepts streams.
+@@ -843,6 +887,9 @@ fn new_stream(py: Python<'_>, acceptor: usize, slot: u32, gn: u32) {
+ fn abandon(slot: u32) {
+     inner(|r| {
+         let c = &mut r.conns[slot as usize];
++        if c.sending || !c.q.is_empty() {
++            return r.lose(slot, None);
++        }
+         c.lost_queued = true;
+         c.lost_done = true;
+         c.dead = true;
+@@ -866,6 +913,11 @@ fn deliver_notes(py: Python<'_>) -> bool {
+                 wake(py, slot, gn, matches!(note, Note::WakeRead));
+                 continue;
+             }
++            if let Note::PauseWriting = note
++                && let Some((http, _)) = inner(|r| r.conn_live(slot, gn).then(|| r.http_of(slot)).flatten())
++            {
++                native::adopt(py, &http, slot, gn);
++            }
+             let proto = inner(|r| r.conn_live(slot, gn).then(|| r.conns[slot as usize].proto.as_ref().map(|p| p.clone_ref(py))).flatten());
+             if let Some(proto) = &proto {
+                 let bound = proto.bind(py);
+diff --git c/src/uring/mod.rs i/src/uring/mod.rs
+index 4af45ea..a819432 100644
+--- c/src/uring/mod.rs
++++ i/src/uring/mod.rs
+@@ -36,6 +36,7 @@ use std::{
+     collections::VecDeque,
+     io,
+     os::fd::RawFd,
++    rc::Rc,
+     sync::{
+         Arc,
+         atomic::{AtomicBool, AtomicU8, Ordering},
+@@ -213,6 +214,8 @@ struct Stats {
+     other_enters: u64,
+     skipped_enters: u64,
+     flushes: u64,
++    http_direct: u64,
++    http_adopted: u64,
+     sqes: u64,
+     cqes: u64,
+     cq_accept: u64,
+@@ -236,11 +239,13 @@ struct Stats {
+     streams_accepted: u64,
+ }
+ 
+-/// What an accepted connection becomes: a callback protocol, or a stream that goes to the
+-/// acceptor with the given index.
++/// What an accepted connection becomes: a callback protocol, a stream that goes to the acceptor
++/// with the given index, or a connection that the driver answers with that entry of
++/// `Inner::https`.
+ enum Kind {
+     Proto(Py<PyAny>),
+     Stream(usize),
++    Http(u8),
+ }
+ 
+ /// Accepted streams that no coroutine has taken yet, and the event that wakes the one
+@@ -268,6 +273,22 @@ struct Listener {
+     waiting: u32,
+ }
+ 
++/// Who gets the bytes of a connection that is not a stream.
++#[derive(Default, Clone, Copy, PartialEq)]
++enum DataTo {
++    /// `data_fn` is the bound method of `proto`.
++    #[default]
++    Method,
++    /// `data_fn` is a plain function that takes `proto` as its first argument.
++    Function,
++    /// No protocol yet, and `data_fn` holds the factory.
++    Factory,
++    /// The driver answers HTTP requests itself.
++    Http,
++    /// As `Http`, and the reply to one request is pending.
++    HttpBusy,
++}
++
+ #[derive(Default)]
+ struct Conn {
+     used: bool,
+@@ -302,10 +323,9 @@ struct Conn {
+     q: send_queue::SendQueue<Py<PyBytes>>,
+     proto: Option<Py<PyAny>>,
+     data_fn: Option<Py<PyAny>>,
+-    //: `data_fn` is a plain function that takes `proto` as its first argument
+-    plain: bool,
+-    //: no protocol yet, and `data_fn` holds the factory
+-    late: bool,
++    data_to: DataTo,
++    //: the entry of `Inner::https` that answers this connection
++    http: u8,
+     transport: Option<Py<Transport>>,
+     //: stream mode: a coroutine reads and writes, nothing is called back
+     stream: bool,
+@@ -451,6 +471,7 @@ struct Inner {
+     renew_at: Option<usize>,
+     //: the class of the last protocol and its `data_received`, with the lab word `classcall`
+     class: Option<(Py<PyAny>, Py<PyAny>)>,
++    https: Vec<Rc<native::Http>>,
+     stats: Stats,
+ }
+ 
+@@ -573,7 +594,7 @@ impl Inner {
+             load_early(std::ptr::from_ref(c).cast::<u8>(), size_of::<Conn>());
+         }
+         if let Some(c) = batch.get(i + 4).and_then(|cqe| self.conn_of(cqe)) {
+-            if let Some(f) = if c.plain { &c.proto } else { &c.data_fn } {
++            if let Some(f) = if c.data_to == DataTo::Function { &c.proto } else { &c.data_fn } {
+                 load_early(f.as_ptr().cast::<u8>(), 64);
+             }
+             if let Some(b) = c.q.front() {
+@@ -582,6 +603,17 @@ impl Inner {
+         }
+     }
+ 
++    /// How the driver answers a live connection, and whether a reply is pending. `None` with a protocol.
++    fn http_of(&self, slot: u32) -> Option<(Rc<native::Http>, bool)> {
++        let c = &self.conns[slot as usize];
++        let busy = match c.data_to {
++            DataTo::Http => false,
++            DataTo::HttpBusy => true,
++            _ => return None,
++        };
++        (!c.dead).then(|| (self.https[c.http as usize].clone(), busy))
++    }
++
+     fn arm_mio(&mut self) {
+         self.mio_armed = true;
+         self.sqe(Sqe {
+@@ -1186,6 +1218,7 @@ impl Inner {
+ mod api;
+ mod driver;
+ mod hugetext;
++mod native;
+ mod stream;
+ use crate::events::Event;
+ use api::Transport;
+diff --git c/src/uring/native.rs i/src/uring/native.rs
+new file mode 100644
+index 0000000..9ba4c5b
+--- /dev/null
++++ i/src/uring/native.rs
+@@ -0,0 +1,195 @@
++//! HTTP/1.1 connections that the driver answers itself.
++//!
++//! A receive that holds exactly one complete request which keeps its connection open costs one
++//! call into Python, the handler, and the connection owns no Python object. Everything else (a
++//! request in parts, pipelining, a malformed or chunked request, a close, bytes or an end of file
++//! while a reply is pending, a full send queue) goes to a protocol object that `adopt` makes at
++//! that moment. It gets the same bytes, and the connection stays with it from then on, so only
++//! the ordinary case is written twice.
++use super::{
++    api::{frame, queue},
++    driver::{attach, inner, report},
++    *,
++};
++use crate::http::{Head, HeadParser};
++
++pub(super) struct Http {
++    pub parser: Py<HeadParser>,
++    //: handler(head, body) returns (status, payload), or anything else for `park`
++    pub handler: Py<PyAny>,
++    //: adopt(transport, busy) returns the protocol that takes a connection over
++    pub adopt: Py<PyAny>,
++    //: park(exchange, reply) arranges a later `exchange.answer(reply, close)` or `exchange.abort()`
++    pub park: Py<PyAny>,
++    //: exceptions from the handler that close the connection without a traceback
++    pub expected: Py<PyAny>,
++}
++
++impl Http {
++    /// Answer `data` if it is one ordinary request. False leaves everything to `adopt`.
++    pub(super) fn serve(&self, py: Python<'_>, data: &[u8], slot: u32, gn: u32) -> bool {
++        //: a refused head is parsed again by the protocol, which knows how to refuse it
++        let Ok(Some(head)) = self.parser.get().read_slice(py, data) else {
++            return false;
++        };
++        let rest = &data[head.size..];
++        if head.chunked
++            || !head.keep_alive
++            || head.minor_version != 1
++            || rest.len() as u64 != head.content_length.unwrap_or(0)
++        {
++            return false;
++        }
++        inner(|r| r.stats.http_direct += 1);
++        let body = PyBytes::new(py, rest);
++        let reply = match Bound::new(py, head).and_then(|head| self.call(py, &head, &body)) {
++            Ok(reply) => reply,
++            Err(err) => {
++                if !err.is_instance(py, self.expected.bind(py)) {
++                    report(py, err);
++                }
++                lose(slot, gn);
++                return true;
++            }
++        };
++        let sent = match reply.cast::<PyTuple>() {
++            Ok(parts) => send(py, slot, gn, parts, false),
++            Err(_) => self.wait(py, &reply, slot, gn),
++        };
++        if let Err(err) = sent {
++            report(py, err);
++            lose(slot, gn);
++        }
++        true
++    }
++
++    fn call<'py>(&self, py: Python<'py>, head: &Bound<'py, Head>, body: &Bound<'py, PyBytes>) -> PyResult<Bound<'py, PyAny>> {
++        let args = [head.as_ptr(), body.as_ptr()];
++        // SAFETY: all pointers are live objects. The call borrows them and returns a new reference or null.
++        unsafe {
++            let res = ffi::PyObject_Vectorcall(self.handler.as_ptr(), args.as_ptr(), args.len(), std::ptr::null_mut());
++            Bound::from_owned_ptr_or_err(py, res)
++        }
++    }
++
++    fn wait(&self, py: Python<'_>, reply: &Bound<'_, PyAny>, slot: u32, gn: u32) -> PyResult<()> {
++        let exchange = Py::new(py, HttpExchange { slot, gn, home: thread_mark() })?;
++        //: before the call, because the reply may already be there
++        inner(|r| {
++            if r.conn_live(slot, gn) {
++                r.conns[slot as usize].data_to = DataTo::HttpBusy;
++            }
++        });
++        self.park.bind(py).call1((exchange, reply)).map(drop)
++    }
++}
++
++/// Give a connection a protocol object, which gets all its events from now on.
++pub(super) fn adopt(py: Python<'_>, http: &Http, slot: u32, gn: u32) -> bool {
++    let busy = inner(|r| {
++        r.stats.http_adopted += 1;
++        let c = &mut r.conns[slot as usize];
++        std::mem::take(&mut c.data_to) == DataTo::HttpBusy
++    });
++    attach(py, |transport| http.adopt.bind(py).call1((transport, busy)), slot, gn)
++        && inner(|r| !r.conns[slot as usize].closing)
++}
++
++/// The same value for every call on one thread, and different for threads that live at the same time.
++fn thread_mark() -> usize {
++    RING.with(|cell| std::ptr::from_ref(cell).addr())
++}
++
++fn send(py: Python<'_>, slot: u32, gn: u32, parts: &Bound<'_, PyTuple>, close: bool) -> PyResult<()> {
++    if parts.len() != 2 {
++        return Err(PyValueError::new_err(format!("a reply has 2 parts, this one has {}", parts.len())));
++    }
++    let (status, payload) = (parts.get_item(0)?, parts.get_item(1)?);
++    let data = frame(py, status.cast::<PyBytes>()?, payload.cast::<PyBytes>()?, close)?;
++    queue(slot, gn, data.unbind())
++}
++
++fn lose(slot: u32, gn: u32) {
++    try_with(|r| {
++        if r.conn_live(slot, gn) {
++            r.lose(slot, None);
++        }
++    });
++}
++
++/// The place of one pending reply. Valid only on the runtime thread.
++#[pyclass(frozen, module = "tonio._tonio")]
++pub(crate) struct HttpExchange {
++    slot: u32,
++    gn: u32,
++    home: usize,
++}
++
++enum Owner {
++    Gone,
++    Driver,
++    Protocol(Py<PyAny>),
++}
++
++#[pymethods]
++impl HttpExchange {
++    /// Send the pending reply, once. Does nothing when the client has gone. A bad reply is printed
++    /// and closes its connection only, because the caller may be answering many in a row.
++    fn answer(&self, py: Python<'_>, reply: &Bound<'_, PyAny>, close: bool) -> PyResult<()> {
++        self.check_thread()?;
++        let owner = try_with(|r| {
++            if !r.conn_live(self.slot, self.gn) {
++                return Owner::Gone;
++            }
++            let c = &mut r.conns[self.slot as usize];
++            if let Some(proto) = &c.proto {
++                return Owner::Protocol(proto.clone_ref(py));
++            }
++            if c.dead || c.data_to != DataTo::HttpBusy {
++                return Owner::Gone;
++            }
++            c.data_to = DataTo::Http;
++            Owner::Driver
++        })
++        .unwrap_or(Owner::Gone);
++        match owner {
++            Owner::Gone => Ok(()),
++            Owner::Protocol(proto) => proto.bind(py).call_method1("answer", (reply, close)).map(drop),
++            Owner::Driver => {
++                if let Err(err) = self.send_any(py, reply, close) {
++                    err.print(py);
++                    lose(self.slot, self.gn);
++                } else if close {
++                    try_with(|r| {
++                        if r.conn_live(self.slot, self.gn) {
++                            r.close_after_flush(self.slot);
++                        }
++                    });
++                }
++                Ok(())
++            }
++        }
++    }
++
++    /// Close the connection without a reply.
++    fn abort(&self) -> PyResult<()> {
++        self.check_thread()?;
++        lose(self.slot, self.gn);
++        Ok(())
++    }
++}
++
++impl HttpExchange {
++    //: a ring that is closed already is no error, but on another thread the reply would get lost silently
++    fn check_thread(&self) -> PyResult<()> {
++        if self.home == thread_mark() { Ok(()) } else { Err(not_here()) }
++    }
++
++    fn send_any(&self, py: Python<'_>, reply: &Bound<'_, PyAny>, close: bool) -> PyResult<()> {
++        if let Ok(parts) = reply.cast::<PyTuple>() {
++            return send(py, self.slot, self.gn, parts, close);
++        }
++        let parts = reply.try_iter()?.collect::<PyResult<Vec<_>>>()?;
++        send(py, self.slot, self.gn, &PyTuple::new(py, parts)?, close)
++    }
++}
+diff --git c/tests/colored/test_uring_http.py i/tests/colored/test_uring_http.py
+new file mode 100644
+index 0000000..ce242c5
+--- /dev/null
++++ i/tests/colored/test_uring_http.py
+@@ -0,0 +1,298 @@
++"""HTTP connections that the ring answers itself. Run this file alone, like test_uring_net.py::
++
++    python -m pytest --noconftest tests/colored/test_uring_http.py
++"""
++
++import socket
++import sys
++import time
++
++import pytest
++
++
++if sys.platform != 'linux':
++    pytest.skip('io_uring is Linux only', allow_module_level=True)
++
++import tonio
++import tonio.colored as t
++
++
++try:
++    _runtime = tonio.runtime(current_thread=True, blocking_threadpool_size=16)
++except Exception as exc:
++    pytest.skip(f'needs its own runtime: {exc}', allow_module_level=True)
++
++from tonio.colored.net.uring import Uring
++from tonio.http import HeadParser
++
++
++HOST = '127.0.0.1'
++OK = b'HTTP/1.1 200 OK'
++GET = b'GET /a HTTP/1.1\r\n\r\n'
++
++
++class Expected(Exception):
++    pass
++
++
++class Protocol:
++    """Takes over a connection and records what it was given."""
++
++    def __init__(self, transport, busy):
++        self.transport = transport
++        self.events = [('busy', busy)]
++        App.adopted.append(self)
++
++    def data_received(self, data):
++        self.events.append(('data', data))
++        self.transport.write(b'<adopted>')
++
++    def eof_received(self):
++        self.events.append(('eof', None))
++        return self.events[0][1]
++
++    def pause_writing(self):
++        self.events.append(('pause', None))
++
++    def answer(self, reply, close):
++        self.events.append(('answer', reply))
++        self.transport.write(b'<answer>')
++        self.transport.close()
++
++
++class App:
++    adopted: list[Protocol] = []
++    parked: list[object] = []
++
++    @staticmethod
++    def handler(head, body):
++        match head.path:
++            case b'/park':
++                return None
++            case b'/expected':
++                raise Expected
++            case b'/error':
++                raise ValueError('printed by the test on purpose')
++            case b'/three':
++                return OK, b'', b''
++            case b'/text':
++                return OK, 'text'
++            case b'/big':
++                return OK, bytes(2_000_000)
++        return OK, head.method + body
++
++    @staticmethod
++    def park(exchange, reply):
++        assert reply is None
++        App.parked.append(exchange)
++
++
++def reply(payload, close=False):
++    tail = b'\r\nConnection: close' if close else b''
++    return OK + b'\r\nContent-Length: %d' % len(payload) + tail + b'\r\n\r\n' + payload
++
++
++def recv_exact(c, n):
++    out = bytearray()
++    while len(out) < n:
++        chunk = c.recv(n - len(out))
++        assert chunk, bytes(out)
++        out += chunk
++    return bytes(out)
++
++
++def ask(c, request, expected):
++    c.sendall(request)
++    assert recv_exact(c, len(expected)) == expected
++
++
++def serve(client, during=None, adopt=Protocol, **options):
++    """Run `client(port)` in a thread against one ring, and return the ring's counters."""
++    App.adopted, App.parked = [], []
++
++    async def main():
++        ring = Uring(**options)
++        sock = socket.create_server((HOST, 0), backlog=128)
++        sock.setblocking(False)
++        parser = HeadParser(['transfer-encoding'], max_head=1024, max_content_length=1000)
++        ring.serve_http([sock], parser=parser, handler=App.handler, adopt=adopt, park=App.park, expected=(Expected,))
++        try:
++            if during is not None:
++                t.spawn.without_tracking(during())
++            await t.spawn_blocking(client, sock.getsockname()[1])
++            for _ in range(200):
++                if ring.open_connections() == 0:
++                    break
++                await t.sleep(0.01)
++            assert ring.open_connections() == 0
++            return ring.stats()
++        finally:
++            ring.close()
++            sock.close()
++
++    return _runtime.run_until_complete(main())
++
++
++async def answer_parked(*args):
++    while not App.parked:
++        await t.sleep(0.002)
++    await t.sleep(0.05)
++    App.parked[0].answer(*args)
++
++
++@pytest.mark.parametrize(
++    'options',
++    [{}, {'multishot': True}, {'direct': True, 'table_size': 1024, 'max_connections': 600, 'headroom': 128}],
++)
++def test_whole_requests_need_no_protocol(options):
++    def client(port):
++        with socket.create_connection((HOST, port)) as c:
++            for _ in range(5):
++                ask(c, GET, reply(b'GET'))
++                ask(c, b'POST /b HTTP/1.1\r\nContent-Length: 3\r\n\r\nxyz', reply(b'POSTxyz'))
++
++    stats = serve(client, **options)
++    assert stats['http_direct'] == 10 and stats['http_adopted'] == 0 and stats['callback_errors'] == 0
++
++
++@pytest.mark.parametrize(
++    'data',
++    [
++        b'GET /a HT',
++        GET + GET,
++        b'NOT HTTP\r\n\r\n',
++        b'GET /a HTTP/1.0\r\n\r\n',
++        b'GET /a HTTP/1.0\r\nConnection: keep-alive\r\n\r\n',
++        b'GET /a HTTP/1.1\r\nConnection: close\r\n\r\n',
++        b'POST /a HTTP/1.1\r\nContent-Length: 3\r\n\r\nxy',
++        b'POST /a HTTP/1.1\r\nContent-Length: 3\r\n\r\nxyzz',
++        b'POST /a HTTP/1.1\r\nContent-Length: 1001\r\n\r\n',
++        b'POST /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n',
++    ],
++)
++def test_anything_else_reaches_a_protocol_unchanged_and_before_the_handler(data):
++    def client(port):
++        with socket.create_connection((HOST, port)) as c:
++            ask(c, GET, reply(b'GET'))
++            ask(c, data, b'<adopted>')
++            ask(c, GET, b'<adopted>')
++
++    stats = serve(client)
++    assert stats['http_direct'] == 1 and stats['http_adopted'] == 1
++    assert App.adopted[0].events[:3] == [('busy', False), ('data', data), ('data', GET)]
++
++
++def test_a_parked_reply_goes_out_and_the_connection_stays_native():
++    def client(port):
++        with socket.create_connection((HOST, port)) as c:
++            ask(c, b'GET /park HTTP/1.1\r\n\r\n', reply(b'late'))
++            ask(c, GET, reply(b'GET'))
++
++    stats = serve(client, lambda: answer_parked([OK, b'late'], False))
++    assert stats['http_direct'] == 2 and stats['http_adopted'] == 0
++
++
++def test_a_parked_reply_can_close():
++    def client(port):
++        with socket.create_connection((HOST, port)) as c:
++            ask(c, b'GET /park HTTP/1.1\r\n\r\n', reply(b'last', close=True))
++            assert c.recv(10) == b''
++
++    serve(client, lambda: answer_parked((OK, b'last'), True))
++
++
++@pytest.mark.parametrize('more', [GET, b''])
++def test_input_behind_a_parked_reply_hands_the_connection_and_the_reply_over(more):
++    def client(port):
++        with socket.create_connection((HOST, port)) as c:
++            c.sendall(b'GET /park HTTP/1.1\r\n\r\n')
++            time.sleep(0.02)
++            if more:
++                ask(c, more, b'<adopted>')
++            else:
++                c.shutdown(socket.SHUT_WR)
++            assert recv_exact(c, 8) == b'<answer>'
++            assert c.recv(10) == b''
++
++    serve(client, lambda: answer_parked((OK, b'late'), False))
++    seen = ('data', more) if more else ('eof', None)
++    assert App.adopted[0].events[:3] == [('busy', True), seen, ('answer', (OK, b'late'))]
++
++
++@pytest.mark.parametrize('path, errors', [(b'/expected', 0), (b'/error', 1), (b'/three', 1), (b'/text', 1)])
++def test_a_failed_request_closes_only_its_connection(path, errors):
++    def client(port):
++        with socket.create_connection((HOST, port)) as a, socket.create_connection((HOST, port)) as b:
++            a.sendall(b'GET ' + path + b' HTTP/1.1\r\n\r\n')
++            assert a.recv(10) == b''
++            ask(b, GET, reply(b'GET'))
++
++    assert serve(client)['callback_errors'] == errors
++
++
++def test_a_bad_parked_reply_closes_the_connection_and_does_not_raise():
++    def client(port):
++        with socket.create_connection((HOST, port)) as c:
++            c.sendall(b'GET /park HTTP/1.1\r\n\r\n')
++            assert c.recv(10) == b''
++
++    serve(client, lambda: answer_parked((OK, None), False))
++
++
++def test_other_threads_are_refused_and_late_answers_do_nothing():
++    failures = []
++
++    def client(port):
++        with socket.create_connection((HOST, port)) as c:
++            c.sendall(b'GET /park HTTP/1.1\r\n\r\n')
++            while not App.parked:
++                time.sleep(0.002)
++            for call in (lambda: App.parked[0].answer((OK, b''), False), App.parked[0].abort):
++                with pytest.raises(RuntimeError) as caught:
++                    call()
++                failures.append(caught.value)
++
++    async def abort():
++        while len(failures) < 2:
++            await t.sleep(0.002)
++        App.parked[0].abort()
++        App.parked[0].answer((OK, b''), False)
++
++    assert serve(client, abort)['http_direct'] == 1
++    App.parked[0].answer((OK, b''), False)
++    App.parked[0].abort()
++    assert len(failures) == 2
++
++
++def test_a_full_send_queue_makes_a_protocol_that_is_told():
++    def client(port):
++        with socket.create_connection((HOST, port)) as c:
++            c.sendall(b'GET /big HTTP/1.1\r\n\r\n')
++            time.sleep(0.05)
++            expected = reply(bytes(2_000_000))
++            assert recv_exact(c, len(expected)) == expected
++
++    serve(client)
++    assert App.adopted[0].events[:2] == [('busy', False), ('pause', None)]
++
++
++def test_a_failing_adopt_closes_the_connection():
++    def adopt(transport, busy):
++        raise RuntimeError('printed by the test on purpose')
++
++    def client(port):
++        with socket.create_connection((HOST, port)) as c:
++            c.sendall(b'GET /a')
++            assert c.recv(10) == b''
++
++    assert serve(client, adopt=adopt)['callback_errors'] == 1
++
++
++def test_silent_connections_time_out():
++    def client(port):
++        with socket.create_connection((HOST, port)) as a, socket.create_connection((HOST, port)) as b:
++            ask(b, GET, reply(b'GET'))
++            assert a.recv(10) == b'' and b.recv(10) == b''
++
++    stats = serve(client, idle_timeout=0.2)
++    assert stats['idle_closed'] == 2 and stats['http_adopted'] == 0
+diff --git c/tonio/_tonio.pyi i/tonio/_tonio.pyi
+index f40d9d9..ed621cf 100644
+--- c/tonio/_tonio.pyi
++++ i/tonio/_tonio.pyi
+@@ -1,6 +1,6 @@
+ import sys
+ from socket import SocketType as _SocketType
+-from collections.abc import Awaitable, Callable, Coroutine, Generator, Sequence
++from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Sequence
+ from typing import Any, Literal, Self, TypeVar
+ 
+ _T = TypeVar('_T')
+@@ -325,6 +325,10 @@ class UringAcceptor:
+     def close(self) -> None: ...
+     def queued(self) -> int: ...
+ 
++class HttpExchange:
++    def answer(self, reply: Iterable[bytes], close: bool) -> None: ...
++    def abort(self) -> None: ...
++
+ class UringServer:
+     def close(self) -> None: ...
+     def pause(self) -> None: ...
+@@ -365,6 +369,16 @@ class Uring:
+         open_rings: bool = False,
+     ): ...
+     def serve(self, sockets: Any, factory: Callable[[Transport], Any]) -> UringServer: ...
++    def serve_http(
++        self,
++        sockets: Any,
++        *,
++        parser: HeadParser,
++        handler: Callable[[Head, bytes], Any],
++        adopt: Callable[[Transport, bool], Any],
++        park: Callable[[HttpExchange, Any], Any],
++        expected: tuple[type[BaseException], ...],
++    ) -> UringServer: ...
+     def listen(self, sockets: Any) -> UringAcceptor: ...
+     def stats(self) -> dict[str, int]: ...
+     def open_connections(self) -> int: ...
+diff --git c/tonio/colored/net/uring.py i/tonio/colored/net/uring.py
+index fd74778..b3ea9ed 100644
+--- c/tonio/colored/net/uring.py
++++ i/tonio/colored/net/uring.py
+@@ -27,6 +27,10 @@ Callbacks use a protocol like asyncio's ``Protocol``::
+ Optional protocol methods are ``eof_received`` (return true to stay open for writing),
+ ``connection_lost``, ``pause_writing`` and ``resume_writing``. Every call must come from the
+ runtime thread. Writes queue as ring entries and leave together at the end of the loop turn.
++
++``ring.serve_http`` answers whole HTTP/1.1 requests with one call to a handler and no object per
++connection. It makes a protocol only for a connection that needs more, such as a request that
++arrives in parts. `goroutines.serve_http` shows how to use it.
+ """
+ 
+ import errno
+@@ -38,6 +42,7 @@ from collections.abc import Awaitable
+ import tonio.colored as t
+ 
+ from ..._tonio import (
++    HttpExchange as HttpExchange,
+     Transport as Transport,
+     Uring as Uring,
+     UringAcceptor as UringAcceptor,
+@@ -48,6 +53,7 @@ from ..._tonio import (
+ 
+ 
+ __all__ = [
++    'HttpExchange',
+     'Transport',
+     'Uring',
+     'UringAcceptor',

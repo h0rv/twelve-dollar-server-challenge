@@ -32,8 +32,8 @@ for word in ${name//+/ }; do
             sed 's/\bcache_/vfs_cache_/g' "$here/patches/wal_vfs.h" >"$dir/wal_vfs.h"
             sed -i -e 's/^static int module_exec(PyObject \*m) {/#include "wal_vfs.h"\n&/' -e 's/^    Error = PyErr_NewException("btreedb.Error"/    if (install_extensions()) { PyErr_SetString(PyExc_RuntimeError, "SQLite extensions"); return -1; }\n&/' "$dir/btreedb.c"
             [[ $(grep -c -e '^#include "wal_vfs.h"' -e 'install_extensions()' "$dir/btreedb.c") == 2 ]] ;;
-        # replies that a batch gives later, and a denser connection object
-        later | layout) patched goroutines GOROUTINES https://github.com/h0rv/python-goroutines.git "$word.goroutines" ;;
+        # replies that a batch gives later, a denser connection object, and HTTP answered by the ring (needs kernel4)
+        later | layout | native) patched goroutines GOROUTINES https://github.com/h0rv/python-goroutines.git "$word.goroutines" ;;
         train2) cp "$here/pgo_like.py" "$dir/pgo_train.py" ;;
         sym) env+=(CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_RELEASE_DEBUG=1) ;;
         *) patched tonio TONIO https://github.com/h0rv/tonio.git "$word" ;;
