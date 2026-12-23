@@ -67,7 +67,16 @@ ONTIME, INORDER = AGED6.replace("+aged+", "+ontime+"), AGED6.replace("+aged+", "
 RULES = [f"{AGED6}@300000", f"{ONTIME}@300000", f"{INORDER}@300000", f"{ONTIME}@310000"]
 #: sends that leave no completion, and replies that btreedb writes together with their HTTP head
 QUIET = ONTIME.replace("+order+", "+order+quiet+frame+") + "+quiet"
-jobs = machines(6, "reply", QUIET, f"{QUIET}+btframe", base=ONTIME, shape="full")
+#: the official probe: a 60 s ramp and a 120 s hold. The official v5 passed it at 230,000 and failed it at 240,000.
+ONECALL = f"{DIRECT}+prefetch"
+PROBE = [f"{V5}@230000", f"{V5}@240000", f"{ONECALL}@280000", f"{ONECALL}@290000", f"{ONECALL}@300000"]
+jobs = [
+    {
+        "name": f"probe {n}", "order": ",".join(PROBE if n % 2 else PROBE[::-1]),
+        "users": 240000, "hold": 120, "target": 99, "profile": 0, "climb": 0, "cap": "1750M", "fresh": 0,
+    }
+    for n in range(1, 13)
+]
 HERE = Path(__file__).parent
 ENTRY = HERE.parent / "submissions/python-goroutines-iouring-v5-h0rv"
 #: the files that each word of a build's name uses, so that a build is made again only when one of them changes
