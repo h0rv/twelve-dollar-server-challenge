@@ -16,9 +16,11 @@ patched() { # LIBRARY VARIABLE URL PATCH: commit the patch on top of the pinned 
     sed -i "s/^$2_REV=.*/$2_REV=$(git -C "$tree" rev-parse HEAD)/" "$dir/build.sh"
     env+=("$2_GIT=file://$tree")
 }
+# These switches change the function that lab changes as well, so they come first.
+if [[ +$name+ == *+btree+* ]]; then git -C "$dir" apply "$here/patches/btree.entry.patch"; grep -q 'lab_read();' "$dir/btreedb.c"; fi
 for word in ${name//+/ }; do
     case $word in
-        base) ;;
+        base | btree) ;;
         # The box would use its own CPU's instructions. The runners differ, so this uses what they all have.
         v3) env+=('RUSTFLAGS=--cfg pyo3_disable_reference_pool -C target-cpu=x86-64-v3'); sed -i 's/^flags=(-O3 /&-march=x86-64-v3 /' "$dir/build.sh"; grep -q 'march=x86-64-v3' "$dir/build.sh" ;;
         alloc) sed -i 's/maturin.build-args=--locked/maturin.build-args="--locked --features mimalloc"/' "$dir/build.sh"; grep -q 'features mimalloc' "$dir/build.sh" ;;
@@ -27,9 +29,9 @@ for word in ${name//+/ }; do
             patched tonio TONIO https://github.com/h0rv/tonio.git rings
             patched tonio TONIO https://github.com/h0rv/tonio.git lab
             patched goroutines GOROUTINES https://github.com/h0rv/python-goroutines.git rings.goroutines
-            cp "$here/patches/wal_vfs.h" "$dir/"
-            sed -i -e 's/^static int module_exec(PyObject \*m) {/#include "wal_vfs.h"\n&\n    if (install_extensions()) { PyErr_SetString(PyExc_RuntimeError, "SQLite extensions"); return -1; }/' "$dir/btreedb.c"
-            grep -q install_extensions "$dir/btreedb.c" ;;
+            sed 's/\bcache_/vfs_cache_/g' "$here/patches/wal_vfs.h" >"$dir/wal_vfs.h"
+            sed -i -e 's/^static int module_exec(PyObject \*m) {/#include "wal_vfs.h"\n&/' -e 's/^    Error = PyErr_NewException("btreedb.Error"/    if (install_extensions()) { PyErr_SetString(PyExc_RuntimeError, "SQLite extensions"); return -1; }\n&/' "$dir/btreedb.c"
+            [[ $(grep -c -e '^#include "wal_vfs.h"' -e 'install_extensions()' "$dir/btreedb.c") == 2 ]] ;;
         # replies that a batch gives later, and a denser connection object
         later | layout) patched goroutines GOROUTINES https://github.com/h0rv/python-goroutines.git "$word.goroutines" ;;
         train2) cp "$here/pgo_like.py" "$dir/pgo_train.py" ;;

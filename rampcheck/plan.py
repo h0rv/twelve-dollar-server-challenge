@@ -45,10 +45,11 @@ def machines(count, name, *arms, base=None, shape="quick"):
     return [cost(f"{name} {n + 1}", *(arms if n % 2 == 0 else arms[::-1]), base=base, shape=shape) for n in range(count)]
 
 
-KERNEL2 = built("kernel+kernel2")
+BTREE = built("btree")
+SMALL = "btrekey+btnolast+btcopy+btdirect"
 jobs = [
-    *machines(3, "code", f"{KERNEL2}+hugetext", f"{KERNEL2}+plaincall", base=KERNEL2),
-    *machines(2, "record", built("kernel+kernel2+kernel2-layout"), base=KERNEL2),
+    *machines(3, "btree", f"{BTREE}+{SMALL}", f"{BTREE}+{SMALL}+btpin+btfetch+bttail", base=BTREE),
+    *machines(2, "tail", f"{BTREE}+bthold", f"{BTREE}+bttail", base=BTREE),
 ]
 HERE = Path(__file__).parent
 ENTRY = HERE.parent / "submissions/python-goroutines-iouring-v5-h0rv"
@@ -56,6 +57,7 @@ ENTRY = HERE.parent / "submissions/python-goroutines-iouring-v5-h0rv"
 USES = {
     "base": [], "v3": [], "alloc": [], "sym": [], "train": ["pgo_seed.py"], "train2": ["pgo_like.py"],
     "lab": ["patches/rings.patch", "patches/lab.patch", "patches/rings.goroutines.patch", "patches/wal_vfs.h"],
+    "btree": ["patches/btree.entry.patch"],
     "later": ["patches/later.goroutines.patch"], "layout": ["patches/layout.goroutines.patch"],
 }
 

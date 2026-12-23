@@ -1,0 +1,848 @@
+--- a/btreedb.c
++++ b/btreedb.c
+@@ -46,6 +46,8 @@
+ #define MAX_FEED_ROWS 32
+ #define MAX_SPAN 4096
+ #define CACHE_SLOTS 16
++#define PIN_SLOTS 1024
++#define MAX_HELD 128
+ 
+ typedef struct {
+     const char *name;
+@@ -81,6 +83,7 @@
+     int newest_index_fields;
+     int newest_index_id_column;
+     int join_column;
++    int order_column;
+     int feed_rows;
+     int narrow_span;
+     const JsonField *fields;
+@@ -97,7 +100,56 @@
+ enum { C_ROW, C_JOIN, C_LIKES, C_NEWEST, C_COUNT };
+ enum { TX_BEGIN, TX_COMMIT, TX_ROLLBACK, TX_COUNT };
+ enum { PLAN_UNKNOWN, PLAN_READY, PLAN_REJECTED };
++enum { TAIL_UNCHECKED, TAIL_ON, TAIL_OFF };
+ 
++/* ---------- experiments ---------- */
++
++/* Switches for one build that compares them, all off by default. They are read once, at import, from
++   ENTRY_LAB, which holds words with commas between them. btpin turns on bthold and btwalk as well. */
++enum { L_REKEY, L_HOLD, L_NOLAST, L_COPY, L_DIRECT, L_TAIL, L_WALK, L_PIN, L_FETCH, L_COUNT };
++static const char *const LAB_WORDS[L_COUNT] = {
++    "btrekey", "bthold", "btnolast", "btcopy", "btdirect", "bttail", "btwalk", "btpin", "btfetch",
++};
++static u8 lab[L_COUNT];
++
++static void lab_read(void) {
++    const char *p = getenv("ENTRY_LAB");
++    while (p && *p) {
++        size_t n = strcspn(p, ",");
++        for (int i = 0; i < L_COUNT; i++)
++            if (strlen(LAB_WORDS[i]) == n && memcmp(LAB_WORDS[i], p, n) == 0) lab[i] = 1;
++        p += n + (p[n] == ',');
++    }
++    if (lab[L_PIN]) lab[L_HOLD] = lab[L_WALK] = 1;
++}
++
++/* btrekey: when SQLite splits a page it may swap two page numbers, and it parks one page under the
++   number of the page that holds the lock bytes. The page cache then believes it holds a page past the
++   end of the database, so the next commit looks through the whole cache for pages to drop. This page
++   cache is SQLite's own, except that a parked page is filed under 0, which is no page's number. */
++#define ONLY_PAGE_SIZE 4096
++#define PARKED_PAGE ((unsigned)(0x40000000 / ONLY_PAGE_SIZE) + 1)
++static sqlite3_pcache_methods2 stock;
++
++static sqlite3_pcache *cache_create(int page_size, int extra, int purgeable) {
++    /* With another page size PARKED_PAGE could be a real page, so such a database does not open. */
++    return page_size == ONLY_PAGE_SIZE ? stock.xCreate(page_size, extra, purgeable) : NULL;
++}
++
++static void cache_rekey(sqlite3_pcache *cache, sqlite3_pcache_page *page, unsigned from, unsigned to) {
++    stock.xRekey(cache, page, from == PARKED_PAGE ? 0 : from, to == PARKED_PAGE ? 0 : to);
++}
++
++static int lab_page_cache(void) {
++    if (sqlite3_config(SQLITE_CONFIG_GETPCACHE2, &stock) != SQLITE_OK) return 0;
++    sqlite3_pcache_methods2 changed = {
++        stock.iVersion, stock.pArg, stock.xInit, stock.xShutdown, cache_create, stock.xCachesize,
++        stock.xPagecount, stock.xFetch, stock.xUnpin, cache_rekey, stock.xTruncate, stock.xDestroy,
++        stock.xShrink,
++    };
++    return sqlite3_config(SQLITE_CONFIG_PCACHE2, &changed) == SQLITE_OK;
++}
++
+ typedef struct {
+     PyObject_HEAD
+     PyMutex lock;
+@@ -117,6 +169,20 @@
+     PyObject *cache_key[CACHE_SLOTS];
+     sqlite3_stmt *cache_stmt[CACHE_SLOTS];
+     int cache_next;
++    /* bthold: the read transaction of the last read is still open. Every SQL statement ends it first. */
++    int held;
++    /* The read's snapshot holds no uncommitted rows. */
++    int settled;
++    /* btpin: pages in use since the transaction began, by page number. */
++    Pgno pin_number[PIN_SLOTS];
++    MemPage *pin_page[PIN_SLOTS];
++    u16 pin_slot[PIN_SLOTS];
++    int npins;
++    /* bttail: between these ids the table and the newest index are known to agree. */
++    int tail_state;
++    i64 tail_lo, tail_hi;
++    size_t feed_size, one_size;
++    unsigned long long n_tail;
+     unsigned long long n_btree;
+     unsigned long long n_fallback;
+     unsigned long long n_resolved;
+@@ -132,6 +198,7 @@
+     char *data;
+     size_t len, cap;
+     int failed;
++    PyObject *bytes;
+     char stack[16384];
+ } Out;
+ 
+@@ -140,10 +207,25 @@
+     o->len = 0;
+     o->cap = sizeof o->stack;
+     o->failed = 0;
++    o->bytes = NULL;
+ }
+ 
++/* btdirect: write into the bytes object that will be returned. The size of the last reply is the guess for
++   this one. A longer reply moves to a plain buffer and is copied at the end as before. */
++static void out_direct(Out *o, size_t guess) {
++    if (!lab[L_DIRECT] || !guess) return;
++    o->bytes = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)(guess + 256));
++    if (!o->bytes) {
++        PyErr_Clear();
++        return;
++    }
++    o->data = PyBytes_AS_STRING(o->bytes);
++    o->cap = guess + 256;
++}
++
+ static void out_free(Out *o) {
+-    if (o->data != o->stack) PyMem_RawFree(o->data);
++    if (o->bytes) Py_CLEAR(o->bytes);
++    else if (o->data != o->stack) PyMem_RawFree(o->data);
+ }
+ 
+ static char *out_grow(Out *o, size_t n) {
+@@ -155,7 +237,7 @@
+         return NULL;
+     }
+     memcpy(grown, o->data, o->len);
+-    if (o->data != o->stack) PyMem_RawFree(o->data);
++    out_free(o);
+     o->data = grown;
+     o->cap = cap;
+     return o->data + o->len;
+@@ -466,8 +548,36 @@
+     out_char(o, '"');
+ }
+ 
++/* btcopy: check and copy in one pass. Returns 0 with nothing appended when a byte needs escaping. */
++static int out_clean_copy(Out *o, Field f) {
++    char *dst = out_room(o, (size_t)f.length + 2);
++    if (!dst) return 1;
++    const u8 *p = f.data, *last = p + f.length - 16;
++    char *to = dst + 1, *to_last = to + f.length - 16;
++    Bytes16 bad = {0}, v;
++    for (; p < last; p += 16, to += 16) {
++        memcpy(&v, p, 16);
++        memcpy(to, &v, 16);
++        bad |= (Bytes16)((v < 32) | (v == '"') | (v == '\\'));
++    }
++    memcpy(&v, last, 16);
++    memcpy(to_last, &v, 16);
++    bad |= (Bytes16)((v < 32) | (v == '"') | (v == '\\'));
++    uint64_t halves[2];
++    memcpy(halves, &bad, sizeof halves);
++    if (halves[0] | halves[1]) return 0;
++    dst[0] = '"';
++    dst[f.length + 1] = '"';
++    o->len += (size_t)f.length + 2;
++    return 1;
++}
++
+ /* Almost every string has nothing to escape: check that first, then write it in one piece. */
+ static void out_json_string(Out *o, Field f) {
++    if (lab[L_COPY] && f.length >= 16) {
++        if (!out_clean_copy(o, f)) out_json_escaped(o, f);
++        return;
++    }
+     if (!all_clean(f.data, f.length)) {
+         out_json_escaped(o, f);
+         return;
+@@ -484,10 +594,26 @@
+ 
+ static int plan_resolve(Conn *c);
+ 
++/* End the read transaction that bthold kept open. Called before any SQL runs. */
++static void hold_end(Conn *c) {
++    if (!c->held) return;
++#ifndef BT_PURE
++    for (int i = 0; i < c->npins; i++) {
++        int slot = c->pin_slot[i];
++        releasePageNotNull(c->pin_page[slot]);
++        c->pin_number[slot] = 0;
++    }
++    c->npins = 0;
++#endif
++    c->held = 0;
++    sqlite3BtreeCommit(c->tree);
++}
++
+ /* Begin (or join) a read transaction and open the cursors in mask. Returns 0 when the
+    caller must answer with SQL. *owned says whether read_end must end the transaction. */
+ static int read_begin(Conn *c, int mask, int *owned) {
+-    for (int attempt = 0; attempt < 2; attempt++) {
++    *owned = 0;
++    for (int attempt = 0; !c->held && attempt < 2; attempt++) {
+         *owned = sqlite3BtreeTxnState(c->tree) == SQLITE_TXN_NONE;
+         u32 cookie;
+         if (sqlite3BtreeBeginTrans(c->tree, 0, (int *)&cookie) != SQLITE_OK) {
+@@ -502,6 +628,11 @@
+         if (*owned && sqlite3BtreeCommit(c->tree) != SQLITE_OK) return 0;
+         if (!plan_resolve(c)) return 0;
+     }
++    c->settled = c->held || *owned;
++    if (lab[L_HOLD] && *owned && sqlite3_get_autocommit(c->db)) {
++        c->held = 1;
++        *owned = 0;
++    }
+     for (int i = 0; i < C_COUNT; i++) {
+         if (!(mask & (1 << i))) continue;
+         sqlite3BtreeCursorZero(c->cursor[i]);
+@@ -714,7 +845,23 @@
+     return cmp == 0;
+ }
+ 
++/* Pages one request keeps until its reply is written. */
++typedef struct {
++    int n;
++    MemPage *page[MAX_HELD];
++} Held;
++
++static inline void held_init(Held *hit) {
++    hit->n = 0;
++}
++
++static inline void held_release(Held *hit) {
+ #ifndef BT_PURE
++    for (int i = 0; i < hit->n; i++) releasePageNotNull(hit->page[i]);
++#endif
++}
++
++#ifndef BT_PURE
+ /* ---------- finding many rows at once ---------- */
+ 
+ /* Where find_rows found each key. The leaves stay held until release_rows, so bytes read
+@@ -730,6 +877,30 @@
+     for (int i = 0; i < n; i++) releasePageNotNull(pages[i]);
+ }
+ 
++/* A page for btwalk. It stays valid until the end of the request, or with btpin until the end of the read
++   transaction, so that the next requests find it without asking the page cache. Only the pointer is kept:
++   every request reads the page itself again. */
++static inline MemPage *take_page(Conn *c, Held *hit, Pgno number) {
++    u32 slot = number & (PIN_SLOTS - 1);
++    int pin = lab[L_PIN] && c->held;
++    if (pin && number && c->pin_number[slot] == number) return c->pin_page[slot];
++    MemPage *page = NULL;
++    if (hit->n == MAX_HELD ||
++        getAndInitPage(c->tree->pBt, number, &page, PAGER_GET_READONLY) != SQLITE_OK) return NULL;
++    if (page->nOverflow) {
++        releasePageNotNull(page);
++        return NULL;
++    }
++    if (pin && !c->pin_number[slot]) {
++        c->pin_number[slot] = number;
++        c->pin_page[slot] = page;
++        c->pin_slot[c->npins++] = (u16)slot;
++        return page;
++    }
++    hit->page[hit->n++] = page;
++    return page;
++}
++
+ /* The rowid of a cell on a table page. SQLite keeps enough bytes after a page for a varint
+    that starts on it. */
+ static inline i64 page_key(MemPage *page, int ix) {
+@@ -765,11 +936,12 @@
+    fetched once. It makes the pager calls sqlite3BtreeTableMoveto makes and only reads pages.
+    Returns 0 with nothing held when the table cannot be read this way. The method is from
+    c-iouring-pavlyhalim #245 and c-iouring-jowinjestine #486. */
+-static int find_rows(Conn *c, int table, const i64 *keys, int n, Found *hit) {
+-    BtShared *shared = c->cursor[table]->pBt;
++static int find_rows(Conn *c, int table, const i64 *keys, int n, Found *hit, Held *held) {
++    BtShared *shared = c->tree->pBt;
++    const int walk = lab[L_WALK];
+     Pgno next[MAX_FEED_ROWS];
+     /* The parent's key before each key's page. Every rowid on the page is larger. */
+-    i64 below[MAX_FEED_ROWS];
++    i64 below[MAX_FEED_ROWS] = {0};
+     u8 bounded[MAX_FEED_ROWS] = {0};
+     for (int i = 0; i < n; i++) next[i] = c->roots[table];
+     for (int depth = 0; depth < BTCURSOR_MAX_DEPTH; depth++) {
+@@ -777,26 +949,45 @@
+         Pgno numbers[MAX_FEED_ROWS];
+         u8 of[MAX_FEED_ROWS];
+         int count = 0, leaves = 0;
++        if (lab[L_FETCH] && lab[L_PIN] && n > 1 && depth)
++            for (int i = 0; i < n; i++) {
++                u32 slot = next[i] & (PIN_SLOTS - 1);
++                if (c->pin_number[slot] == next[i]) __builtin_prefetch(c->pin_page[slot]);
++            }
+         for (int i = 0; i < n; i++) {
+             int k = 0;
+             while (k < count && numbers[k] != next[i]) k++;
+             if (k == count) {
+                 MemPage *page = NULL;
+-                if (getAndInitPage(shared, next[i], &page, PAGER_GET_READONLY) != SQLITE_OK) {
+-                    release_pages(pages, count);
++                if (walk) page = take_page(c, held, next[i]);
++                else if (getAndInitPage(shared, next[i], &page, PAGER_GET_READONLY) != SQLITE_OK) page = NULL;
++                if (!page) {
++                    if (!walk) release_pages(pages, count);
+                     return 0;
+                 }
+                 numbers[count] = next[i];
+                 pages[count++] = page;
+                 leaves += page->leaf;
+                 if (!page->intKey || !page->nCell || page->nOverflow) {
+-                    release_pages(pages, count);
++                    if (!walk) release_pages(pages, count);
+                     return 0;
+                 }
+             }
+             of[i] = (u8)k;
+         }
+         if (leaves == count) {
++            if (lab[L_FETCH] && n > 1) {
++                for (int i = 0; i < n; i++) {
++                    u64 guess = (u64)keys[i] - (u64)below[i] - 1;
++                    if (bounded[i] && guess < pages[of[i]]->nCell)
++                        __builtin_prefetch(pages[of[i]]->aCellIdx + 2 * guess);
++                }
++                for (int i = 0; i < n; i++) {
++                    u64 guess = (u64)keys[i] - (u64)below[i] - 1;
++                    if (bounded[i] && guess < pages[of[i]]->nCell)
++                        __builtin_prefetch(page_cell(pages[of[i]], (u32)guess));
++                }
++            }
+             for (int i = 0; i < n; i++) {
+                 MemPage *page = pages[of[i]];
+                 /* Without a gap in the rowids the row is in this cell. Its rowid proves it. */
+@@ -811,7 +1002,7 @@
+                 hit->ix[i] = ix;
+             }
+             memcpy(hit->held, pages, (size_t)count * sizeof *pages);
+-            hit->nheld = count;
++            hit->nheld = walk ? 0 : count;
+             return 1;
+         }
+         i64 first[MAX_FEED_ROWS], last[MAX_FEED_ROWS];
+@@ -831,11 +1022,110 @@
+                 bounded[i] = 1;
+             }
+         }
+-        release_pages(pages, count);
++        if (!walk) release_pages(pages, count);
+         if (leaves) return 0;
+     }
+     return 0;
+ }
++
++/* ---------- btwalk: the indexes and the end of the table by page ---------- */
++
++static inline Pgno child_page(MemPage *page, int ix) {
++    return get4byte(ix < page->nCell ? findCell(page, ix) : page->aData + page->hdrOffset + 8);
++}
++
++/* Append the first ids of the newest index to ids[n..feed_rows). Returns the new n, or -1. */
++static int walk_newest(Conn *c, Held *held, Pgno number, int depth, i64 *ids, int n) {
++    MemPage *page = depth < BTCURSOR_MAX_DEPTH ? take_page(c, held, number) : NULL;
++    if (!page || page->intKey) return -1;
++    for (int ix = 0; n < c->plan->feed_rows; ix++) {
++        if (!page->leaf) {
++            n = walk_newest(c, held, child_page(page, ix), depth + 1, ids, n);
++            if (n < 0 || n >= c->plan->feed_rows) return n;
++        }
++        if (ix >= page->nCell) break;
++        if (!index_int(page, ix, c->plan->newest_index_id_column, &ids[n])) return -1;
++        n++;
++    }
++    return n;
++}
++
++/* count_likes by page. RUN_MORE when every entry of this part of the tree was at most hi. */
++static int walk_likes(Conn *c, Held *held, Pgno number, int depth, i64 lo, i64 hi, unsigned *counts) {
++    MemPage *page = depth < BTCURSOR_MAX_DEPTH ? take_page(c, held, number) : NULL;
++    if (!page || page->intKey) return RUN_FAIL;
++    int ix = 0, end = page->nCell;
++    i64 id;
++    if (end) {
++        if (!index_int(page, end - 1, 0, &id)) return RUN_FAIL;
++        if (id < lo) ix = end;
++    }
++    while (ix < end) {
++        int mid = (ix + end) / 2;
++        if (!index_int(page, mid, 0, &id)) return RUN_FAIL;
++        if (id < lo) ix = mid + 1;
++        else end = mid;
++    }
++    for (;; ix++) {
++        if (!page->leaf) {
++            int run = walk_likes(c, held, child_page(page, ix), depth + 1, lo, hi, counts);
++            if (run != RUN_MORE) return run;
++        }
++        if (ix >= page->nCell) return RUN_MORE;
++        if (!index_int(page, ix, 0, &id) || id < lo) return RUN_FAIL;
++        if (id > hi) return RUN_DONE;
++        counts[id - lo]++;
++    }
++}
++
++typedef struct {
++    i64 id;
++    const u8 *record;
++    u32 size;
++} Row;
++
++/* Rows from the end of the posts table, last first. Returns the new n, or -1. */
++static int walk_tail(Conn *c, Held *held, Pgno number, int depth, Row *rows, int n) {
++    MemPage *page = depth < BTCURSOR_MAX_DEPTH ? take_page(c, held, number) : NULL;
++    if (!page || !page->intKey) return -1;
++    if (page->leaf) {
++        for (int ix = page->nCell - 1; ix >= 0 && n < c->plan->feed_rows; ix--, n++) {
++            Row row;
++            const u8 *record = table_row(page, ix, &row.size, &row.id);
++            if (!record) return -1;
++            rows[n] = (Row){row.id, record, row.size};
++        }
++        return n;
++    }
++    for (int ix = page->nCell; ix >= 0 && n >= 0 && n < c->plan->feed_rows; ix--)
++        n = walk_tail(c, held, child_page(page, ix), depth + 1, rows, n);
++    return n;
++}
++
++/* The same with SQLite's cursor: Last, then Previous only to reach the leaf before. */
++static int cursor_tail(Conn *c, Held *hit, Row *rows) {
++    BtCursor *cur = c->cursor[C_ROW];
++    int n = 0, empty;
++    if (sqlite3BtreeLast(cur, &empty) != SQLITE_OK) return -1;
++    while (!empty && n < c->plan->feed_rows) {
++        MemPage *page = cur->pPage;
++        if (!page->leaf || hit->n == MAX_HELD) return -1;
++        sqlite3PagerRef(page->pDbPage);
++        hit->page[hit->n++] = page;
++        for (int ix = cur->ix; ix >= 0 && n < c->plan->feed_rows; ix--, n++) {
++            Row row;
++            const u8 *record = table_row(page, ix, &row.size, &row.id);
++            if (!record) return -1;
++            rows[n] = (Row){row.id, record, row.size};
++        }
++        if (n >= c->plan->feed_rows) break;
++        int rc = SQLITE_OK;
++        for (int left = cur->ix + 1; left > 0 && rc == SQLITE_OK; left--) rc = sqlite3BtreePrevious(cur, 0);
++        if (rc == SQLITE_DONE) break;
++        if (rc != SQLITE_OK) return -1;
++    }
++    return n;
++}
+ #endif
+ 
+ static int write_object(Conn *c, Out *o, i64 rowid, const Field *row, const Field *joined, unsigned likes) {
+@@ -871,21 +1161,31 @@
+            write_object(c, o, rowid, row, joined, likes);
+ }
+ 
+-static int feed_rows(Conn *c, Out *o) {
++static inline int likes_between(Conn *c, Held *held, i64 lo, i64 hi, unsigned *counts, int near_end) {
++#ifndef BT_PURE
++    if (lab[L_WALK]) return walk_likes(c, held, c->roots[C_LIKES], 0, lo, hi, counts) != RUN_FAIL;
++#endif
++    return count_likes(c, lo, hi, counts, near_end);
++}
++
++/* The ids of the newest posts, newest first, from the index. Returns how many, or -1. */
++static inline int newest_ids(Conn *c, Held *held, i64 *ids) {
+     const ReadPlan *p = c->plan;
++#ifndef BT_PURE
++    if (lab[L_WALK]) return walk_newest(c, held, c->roots[C_NEWEST], 0, ids, 0);
++#endif
+     BtCursor *newest = c->cursor[C_NEWEST];
+-    i64 ids[MAX_FEED_ROWS];
+     int n = 0, empty;
+-    if (sqlite3BtreeFirst(newest, &empty) != SQLITE_OK) return 0;
++    if (sqlite3BtreeFirst(newest, &empty) != SQLITE_OK) return -1;
+ #ifdef BT_PURE
+     while (!empty && n < p->feed_rows) {
+         u32 size;
+         const u8 *entry = cursor_payload(newest, &size);
+-        if (!entry || !entry_int(entry, size, p->newest_index_id_column, &ids[n])) return 0;
++        if (!entry || !entry_int(entry, size, p->newest_index_id_column, &ids[n])) return -1;
+         if (++n >= p->feed_rows) break;
+         int rc = sqlite3BtreeNext(newest, 0);
+         if (rc == SQLITE_DONE) break;
+-        if (rc != SQLITE_OK) return 0;
++        if (rc != SQLITE_OK) return -1;
+     }
+ #else
+     while (!empty && n < p->feed_rows) {
+@@ -896,14 +1196,87 @@
+             if (batch > p->feed_rows - n) batch = p->feed_rows - n;
+         }
+         for (int k = 0; k < batch; k++)
+-            if (!index_int(page, newest->ix + k, p->newest_index_id_column, &ids[n + k])) return 0;
++            if (!index_int(page, newest->ix + k, p->newest_index_id_column, &ids[n + k])) return -1;
+         n += batch;
+         if (n >= p->feed_rows) break;
+         for (int k = 0; k < batch && rc == SQLITE_OK; k++) rc = sqlite3BtreeNext(newest, 0);
+         if (rc == SQLITE_DONE) break;
+-        if (rc != SQLITE_OK) return 0;
++        if (rc != SQLITE_OK) return -1;
+     }
+ #endif
++    return n;
++}
++
++#ifndef BT_PURE
++/* 1 when created_at of the newer row is not before the older row's, compared as SQLite compares TEXT. */
++static int in_order(Conn *c, const Row *newer, const Row *older) {
++    Field a[MAX_COLUMNS], b[MAX_COLUMNS];
++    int column = c->plan->order_column;
++    if (!decode_record(newer->record, newer->size, a, column + 1) ||
++        !decode_record(older->record, older->size, b, column + 1) || !is_text(a[column]) || !is_text(b[column]))
++        return 0;
++    u32 x = a[column].length, y = b[column].length;
++    int cmp = memcmp(a[column].data, b[column].data, x < y ? x : y);
++    return cmp > 0 || (cmp == 0 && x >= y);
++}
++
++/* bttail: the feed's rows from the end of the table, which holds the newest posts as long as created_at never
++   goes back while ids go up. The first use compares the ids with the index. After that each new row is
++   compared with the one before it. If more rows arrived than one feed shows, the ids are compared with the
++   index again. The first disagreement turns this off for good. Returns 1 with rows and ids filled in, 0 when
++   the index must be used, -1 after an error. */
++static int tail_rows(Conn *c, Held *held, Row *rows, i64 *ids) {
++    const int want = c->plan->feed_rows;
++    int n = lab[L_WALK] ? walk_tail(c, held, c->roots[C_ROW], 0, rows, 0) : cursor_tail(c, held, rows);
++    if (n < want) return n < 0 ? -1 : 0;
++    for (int i = 0; i < n; i++) ids[i] = rows[i].id;
++    i64 lo = ids[n - 1], hi = ids[0];
++    if (c->tail_state == TAIL_ON && lo >= c->tail_lo && lo <= c->tail_hi && hi >= c->tail_hi) {
++        for (int i = 0; ids[i] > c->tail_hi; i++)
++            if (!in_order(c, &rows[i], &rows[i + 1])) {
++                c->tail_state = TAIL_OFF;
++                return 0;
++            }
++    } else {
++        i64 check[MAX_FEED_ROWS];
++        int m = newest_ids(c, held, check);
++        if (m < 0) return -1;
++        if (m != n || memcmp(check, ids, (size_t)n * sizeof *ids)) {
++            c->tail_state = TAIL_OFF;
++            return 0;
++        }
++        c->tail_state = TAIL_ON;
++    }
++    c->tail_lo = lo;
++    c->tail_hi = hi;
++    c->n_tail++;
++    return 1;
++}
++#endif
++
++/* bttail trusts rows it has seen, so a post that is changed, removed or added below them turns it off. */
++static void tail_watch(void *arg, int op, const char *schema, const char *table, sqlite3_int64 rowid) {
++    Conn *c = arg;
++    if (strcmp(table, c->plan->row_table) == 0 && (op != SQLITE_INSERT || rowid <= c->tail_hi))
++        c->tail_state = TAIL_OFF;
++}
++
++static int feed_rows(Conn *c, Out *o, Held *hit) {
++    const ReadPlan *p = c->plan;
++    i64 ids[MAX_FEED_ROWS];
++    int n = 0;
++#ifndef BT_PURE
++    Row tail[MAX_FEED_ROWS];
++    int from_tail = 0;
++    if (lab[L_TAIL] && c->settled && c->tail_state != TAIL_OFF) {
++        from_tail = tail_rows(c, hit, tail, ids);
++        if (from_tail < 0) return 0;
++        n = p->feed_rows;
++    }
++    if (!from_tail)
++#endif
++        n = newest_ids(c, hit, ids);
++    if (n < 0) return 0;
+     unsigned counts[MAX_SPAN];
+     unsigned *count_of[MAX_FEED_ROWS];
+     unsigned single[MAX_FEED_ROWS] = {0};
+@@ -915,11 +1288,11 @@
+         }
+         if ((u64)(hi - lo) < (u64)p->narrow_span && p->narrow_span <= MAX_SPAN) {
+             memset(counts, 0, (size_t)(hi - lo + 1) * sizeof counts[0]);
+-            if (!count_likes(c, lo, hi, counts, 1)) return 0;
++            if (!likes_between(c, hit, lo, hi, counts, 1)) return 0;
+             for (int i = 0; i < n; i++) count_of[i] = &counts[ids[i] - lo];
+         } else {
+             for (int i = 0; i < n; i++) {
+-                if (!count_likes(c, ids[i], ids[i], &single[i], 0)) return 0;
++                if (!likes_between(c, hit, ids[i], ids[i], &single[i], 0)) return 0;
+                 count_of[i] = &single[i];
+             }
+         }
+@@ -942,9 +1315,23 @@
+ #else
+     Field row[MAX_FEED_ROWS][MAX_COLUMNS], author[MAX_COLUMNS];
+     i64 authors[MAX_FEED_ROWS];
+-    MemPage *posts[MAX_FEED_ROWS];
+-    int nposts = 0, page_ix = 0, ok = 1;
+-    for (int i = 0; ok && i < n; i++) {
++    int page_ix = 0, ok = 1;
++    Found found;
++    const int walk = lab[L_WALK] && !from_tail;
++    if (walk && n && !find_rows(c, C_ROW, ids, n, &found, hit)) return 0;
++    for (int i = 0; ok && (walk || from_tail) && i < n; i++) {
++        Row at = {ids[i], NULL, 0};
++        if (from_tail) at = tail[i];
++        else if (found.page[i]) {
++            u32 size;
++            i64 rowid;
++            const u8 *record = table_row(found.page[i], found.ix[i], &size, &rowid);
++            at = (Row){rowid, record, size};
++        }
++        ok = at.record && at.id == ids[i] && decode_record(at.record, at.size, row[i], c->row_columns) &&
++             field_int(row[i][p->join_column], &authors[i]);
++    }
++    for (int i = 0; ok && !walk && !from_tail && i < n; i++) {
+         u32 size;
+         i64 rowid;
+         const u8 *record = NULL;
+@@ -960,13 +1347,13 @@
+             record = table_row(rows->pPage, page_ix, &size, &rowid);
+             /* The cursor lets go of this leaf when it moves on, and row points into it. */
+             sqlite3PagerRef(rows->pPage->pDbPage);
+-            posts[nposts++] = rows->pPage;
++            hit->page[hit->n++] = rows->pPage;
+         }
+         ok = record && rowid == ids[i] && decode_record(record, size, row[i], c->row_columns) &&
+              field_int(row[i][p->join_column], &authors[i]);
+     }
+     Found users;
+-    if (ok && n && (ok = find_rows(c, C_JOIN, authors, n, &users))) {
++    if (ok && n && (ok = find_rows(c, C_JOIN, authors, n, &users, hit))) {
+         for (int i = 0; ok && i < n; i++) {
+             u32 size;
+             i64 rowid;
+@@ -977,7 +1364,6 @@
+         }
+         release_pages(users.held, users.nheld);
+     }
+-    release_pages(posts, nposts);
+     if (!ok) return 0;
+ #endif
+     out_lit(o, &p->feed_close);
+@@ -985,15 +1371,37 @@
+ }
+ 
+ /* Returns 1 with a result in o, 2 when the post does not exist, 0 to fall back. */
+-static int one_row(Conn *c, i64 id, Out *o) {
++static int one_row(Conn *c, i64 id, Out *o, Held *held) {
+     const ReadPlan *p = c->plan;
++#ifndef BT_PURE
++    if (lab[L_WALK]) {
++        Found post, user;
++        Field fields[MAX_COLUMNS], author[MAX_COLUMNS];
++        u32 size;
++        i64 at, key;
++        unsigned count = 0;
++        if (!find_rows(c, C_ROW, &id, 1, &post, held)) return 0;
++        if (!post.page[0]) return 2;
++        const u8 *record = table_row(post.page[0], post.ix[0], &size, &at);
++        if (!record || !decode_record(record, size, fields, c->row_columns) ||
++            !field_int(fields[p->join_column], &key) || !find_rows(c, C_JOIN, &key, 1, &user, held) || !user.page[0])
++            return 0;
++        record = table_row(user.page[0], user.ix[0], &size, &at);
++        if (!record || !decode_record(record, size, author, c->join_columns) ||
++            !likes_between(c, held, id, id, &count, 0)) return 0;
++        out_lit(o, &p->one_open);
++        int written = write_object(c, o, id, fields, author, count);
++        out_lit(o, &p->one_close);
++        return written && !o->failed;
++    }
++#endif
+     BtCursor *rows = c->cursor[C_ROW];
+     int found = seek_row(rows, id, 1);
+     if (found <= 0) return found == 0 ? 2 : 0;
+     unsigned likes = 0;
+     Field row[MAX_COLUMNS];
+     i64 rowid;
+-    if (!count_likes(c, id, id, &likes, 1) || !load_row(rows, c->row_columns, &rowid, row)) return 0;
++    if (!count_likes(c, id, id, &likes, !lab[L_NOLAST]) || !load_row(rows, c->row_columns, &rowid, row)) return 0;
+     out_lit(o, &p->one_open);
+     int ok = append_object(c, o, rowid, row, likes);
+     out_lit(o, &p->one_close);
+@@ -1119,6 +1527,7 @@
+     if (!stmt) goto done;
+     rows = PyList_New(0);
+     if (!rows) goto done;
++    hold_end(c);
+     int rc = params ? bind_params(stmt, params) : 0;
+     if (rc == 0) rc = run_statement(c, stmt, rows);
+     if (rc > 0) raise_sqlite(c, rc);
+@@ -1139,6 +1548,7 @@
+     PyObject *result = NULL;
+     if (conn_check(c)) {
+         int rc;
++        hold_end(c);
+         Py_BEGIN_ALLOW_THREADS
+         rc = sqlite3_exec(c->db, text, NULL, NULL, NULL);
+         Py_END_ALLOW_THREADS
+@@ -1154,6 +1564,7 @@
+ static int run_tx(Conn *c, int which) {
+     static const char *const sql[TX_COUNT] = {"BEGIN", "COMMIT", "ROLLBACK"};
+     sqlite3_stmt *stmt = c->tx_stmt[which];
++    hold_end(c);
+     if (!stmt) {
+         int rc = sqlite3_prepare_v2(c->db, sql[which], -1, &stmt, NULL);
+         if (rc != SQLITE_OK) return rc;
+@@ -1216,7 +1627,7 @@
+ 
+ static PyObject *Conn_stats(Conn *c, PyObject *unused) {
+     PyMutex_Lock(&c->lock);
+-    PyObject *d = Py_BuildValue("{s:K,s:K,s:K,s:s}", "btree", c->n_btree, "fallback", c->n_fallback,
++    PyObject *d = Py_BuildValue("{s:K,s:K,s:K,s:K,s:s}", "tail", c->n_tail, "btree", c->n_btree, "fallback", c->n_fallback,
+                                 "plans_resolved", c->n_resolved, "plan",
+                                 c->plan_state == PLAN_READY ? "ready"
+                                 : c->plan_state == PLAN_REJECTED ? "rejected" : "unknown");
+@@ -1259,12 +1670,20 @@
+     PyObject *result;
+     if (status == 1) {
+         c->n_btree++;
+-        result = PyBytes_FromStringAndSize(o->data, (Py_ssize_t)o->len);
++        if (o->bytes) {
++            result = o->bytes;
++            o->bytes = NULL;
++            o->data = o->stack;
++            _PyBytes_Resize(&result, (Py_ssize_t)o->len);
++        } else {
++            result = PyBytes_FromStringAndSize(o->data, (Py_ssize_t)o->len);
++        }
+     } else if (status == 2) {
+         c->n_btree++;
+         result = Py_NewRef(Py_None);
+     } else {
+         c->n_fallback++;
++        hold_end(c);
+         result = sql_one(c, cache, sql, param);
+     }
+     out_free(o);
+@@ -1277,11 +1696,17 @@
+     if (conn_check(c)) {
+         Out o;
+         out_init(&o);
+-        int owned, mask = (1 << C_COUNT) - 1, status = 0;
++        out_direct(&o, c->feed_size);
++        int owned, mask = lab[L_WALK] ? 0 : (1 << C_COUNT) - 1, status = 0;
+         if (read_begin(c, mask, &owned)) {
+-            status = feed_rows(c, &o);
++            Held held;
++            held_init(&held);
++            status = feed_rows(c, &o, &held);
++            held_release(&held);
+             if (!read_end(c, mask, owned)) status = 0;
+         }
++        if (status == 1)
++            c->feed_size = o.len;
+         result = finish_read(c, status, &o, &c->feed_stmt, c->plan->feed_sql, NULL);
+     }
+     PyMutex_Unlock(&c->lock);
+@@ -1296,11 +1721,17 @@
+     if (conn_check(c)) {
+         Out o;
+         out_init(&o);
+-        int owned, mask = (1 << C_ROW) | (1 << C_JOIN) | (1 << C_LIKES), status = 0;
++        out_direct(&o, c->one_size);
++        int owned, mask = lab[L_WALK] ? 0 : (1 << C_ROW) | (1 << C_JOIN) | (1 << C_LIKES), status = 0;
+         if (read_begin(c, mask, &owned)) {
+-            status = one_row(c, id, &o);
++            Held held;
++            held_init(&held);
++            status = one_row(c, id, &o, &held);
++            held_release(&held);
+             if (!read_end(c, mask, owned)) status = 0;
+         }
++        if (status == 1)
++            c->one_size = o.len;
+         result = finish_read(c, status, &o, &c->one_stmt, c->plan->one_sql, &id);
+     }
+     PyMutex_Unlock(&c->lock);
+@@ -1310,6 +1741,7 @@
+ /* ---------- connection object ---------- */
+ 
+ static void release(Conn *c) {
++    hold_end(c);
+     for (int i = 0; i < CACHE_SLOTS; i++) {
+         if (c->cache_key[i]) {
+             sqlite3_finalize(c->cache_stmt[i]);
+@@ -1361,6 +1793,8 @@
+     const ReadPlan *p = c->plan;
+     c->tree = sqlite3DbNameToBtree(c->db, "main");
+     c->row_columns = plan_columns(p, FROM_ROWID, FROM_ROW_TEXT, p->join_column + 1);
++    if (p->order_column >= c->row_columns)
++        c->row_columns = p->order_column + 1;
+     c->join_columns = plan_columns(p, FROM_JOINED_TEXT, FROM_JOINED_TEXT, 1);
+     if (!c->tree || !plan_lits_fit(p) || c->row_columns > MAX_COLUMNS || c->join_columns > MAX_COLUMNS ||
+         p->feed_rows > MAX_FEED_ROWS || p->newest_index_fields > MAX_COLUMNS)
+@@ -1394,6 +1828,7 @@
+         return NULL;
+     }
+     sqlite3_busy_timeout(c->db, 5000);
++    if (lab[L_TAIL]) sqlite3_update_hook(c->db, tail_watch, c);
+     if (!conn_setup(c)) {
+         PyErr_SetString(Error, "cannot set up B-tree cursors");
+         Py_DECREF(c);
+@@ -1437,6 +1872,11 @@
+ };
+ 
+ static int module_exec(PyObject *m) {
++    lab_read();
++    if (lab[L_REKEY] && !lab_page_cache()) {
++        PyErr_SetString(PyExc_ImportError, "btrekey: SQLite refused the page cache");
++        return -1;
++    }
+     Error = PyErr_NewException("btreedb.Error", NULL, NULL);
+     IntegrityError = PyErr_NewException("btreedb.IntegrityError", Error, NULL);
+     ConnType = (PyTypeObject *)PyType_FromSpec(&Conn_spec);
+--- a/build.sh
++++ b/build.sh
+@@ -46,7 +46,10 @@
+ rm -rf .build/prof .build/train.db*
+ mkdir -p .build/prof
+ cc "${flags[@]}" -fprofile-generate="$PWD/.build/prof" -fprofile-update=atomic
+-"$UV_PYTHON" -X gil=0 pgo_train.py .build/train.db
++# Once with the ENTRY_LAB switches off, then with two sets of them, so that no switch is built as code that never runs.
++for words in "" btrekey,bthold,btnolast,btcopy,btdirect,bttail btrekey,btcopy,btdirect,bttail,btpin,btfetch; do
++    ENTRY_LAB=$words "$UV_PYTHON" -X gil=0 pgo_train.py .build/train.db
++done
+ [[ -n $(find .build/prof -name '*.gcda' -print -quit) ]]
+ cc "${flags[@]}" -fprofile-use="$PWD/.build/prof" -fprofile-correction
+ rm -rf .build/prof .build/train.db*
+--- a/challenge_plan.h
++++ b/challenge_plan.h
+@@ -67,6 +67,8 @@
+     .newest_index_fields = 2,
+     .newest_index_id_column = 1,
+     .join_column = 1,
++    /* created_at, the first key of the newest index */
++    .order_column = 3,
+     .feed_rows = 20,
+     /* One range walk of the likes index when the feed's ids lie this close together. */
+     .narrow_span = 512,
