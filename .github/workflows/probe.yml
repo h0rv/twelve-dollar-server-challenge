@@ -22,4 +22,4 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq liburing-dev gcc >/dev/null
           sudo sysctl -qw kernel.io_uring_disabled=0
           gcc -O2 -Wall -o /tmp/pinned rampcheck/probe/pinned.c -luring
-          for idle in 0 1; do for multi in 0 1; do sudo timeout 100 /tmp/pinned $idle $multi || echo "failed: $?"; done; done
+          for idle in 0 1; do for multi in 0 1; do sudo timeout 100 /tmp/pinned $idle $multi; done; done

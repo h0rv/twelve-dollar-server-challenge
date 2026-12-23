@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -110,6 +111,8 @@ int main(int argc, char **argv) {
     multi = atoi(argv[2]);
     check(idle <= 64, "at most 64 idle connections");
     printf("== idle=%d multishot=%d\n", idle, multi);
+    struct rlimit files = {TABLE * 2, TABLE * 2};
+    check(setrlimit(RLIMIT_NOFILE, &files) == 0, "file limit");
     struct io_uring_params p = {0};
     check(io_uring_queue_init_params(512, &ring, &p) == 0, "ring");
     int *empty = malloc(TABLE * sizeof *empty);
