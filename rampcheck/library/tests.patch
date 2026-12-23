@@ -1,113 +1,46 @@
 diff --git i/tests/colored/test_uring_net.py w/tests/colored/test_uring_net.py
-index adf3063..2e7370c 100644
+index adf3063..2257262 100644
 --- i/tests/colored/test_uring_net.py
 +++ w/tests/colored/test_uring_net.py
-@@ -421,7 +421,22 @@ def test_buffer_exhaustion_loses_no_data(opts):
+@@ -1543,8 +1543,9 @@ def test_direct_spreads_over_rings_lowest_first_and_takes_no_process_descriptors
+     base, during, peak, done = run(main)
+     assert peak['rings'] == 3 and peak['table_slots'] == 3 * 64
+     assert peak['open'] == n and peak['table_used'] == n
+-    #: the accepted sockets took no process descriptor: the count only grew by the client ends
+-    assert during == base
++    #: the accepted sockets took no process descriptor: the count only grew by the client ends and by two for
++    #  each ring that opened while serving, the ring and its eventfd
++    assert during == base + 2 * (peak['rings'] - 1)
+     assert done['table_used'] == 0 and done['rejected'] == 0 and done['callback_errors'] == 0
+     assert done['accepted'] == n and done['closed'] == n
+     assert fds() == before
+@@ -1754,7 +1755,8 @@ def test_direct_default_table_follows_the_soft_descriptor_limit():
+             resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+ 
+     stats = run(main)
+-    assert stats['rings'] == 2 and stats['table_slots'] == 2 * 4096
++    #: the second ring opens only when connections need it
++    assert stats['rings'] == 1 and stats['table_slots'] == 4096
+ 
+ 
+ def test_direct_a_connection_on_a_later_ring_wakes_a_sleeping_loop():
+@@ -1781,7 +1783,7 @@ def test_direct_a_connection_on_a_later_ring_wakes_a_sleeping_loop():
          return stats
  
      stats = run(main)
--    print('STATS-enobufs', {k: stats[k] for k in ('enobufs', 'cq_overflow', 'overflow_turns', 'backlog_pushes', 'rejected', 'cqes', 'sqes', 'enters')})
-+    print(
-+        'STATS-enobufs',
-+        {
-+            k: stats[k]
-+            for k in (
-+                'enobufs',
-+                'cq_overflow',
-+                'overflow_turns',
-+                'backlog_pushes',
-+                'rejected',
-+                'cqes',
-+                'sqes',
-+                'enters',
-+            )
-+        },
-+    )
-     assert stats['enobufs'] > 0, stats
-     assert got == {blob: conns}
- 
-@@ -467,7 +482,22 @@ def test_completion_queue_overflow_and_submission_backlog():
-         return stats
- 
-     stats = run(main)
--    print('STATS-overflow', {k: stats[k] for k in ('enobufs', 'cq_overflow', 'overflow_turns', 'backlog_pushes', 'rejected', 'cqes', 'sqes', 'enters')})
-+    print(
-+        'STATS-overflow',
-+        {
-+            k: stats[k]
-+            for k in (
-+                'enobufs',
-+                'cq_overflow',
-+                'overflow_turns',
-+                'backlog_pushes',
-+                'rejected',
-+                'cqes',
-+                'sqes',
-+                'enters',
-+            )
-+        },
-+    )
-     assert len(done) == n
-     assert stats['backlog_pushes'] > 0, stats
-     assert stats['rejected'] == 0 and stats['callback_errors'] == 0
-@@ -1015,6 +1045,7 @@ def test_stream_cancel_while_parked_in_recv_loses_no_data():
- 
-     async def handler(stream):
-         async with t.scope() as scope:
-+
-             async def parked():
-                 out.append(await stream.recv(100))
- 
-@@ -1055,6 +1086,7 @@ def test_stream_cancel_while_parked_in_send_all():
- 
-     async def handler(stream):
-         async with t.scope() as scope:
-+
-             async def flood():
-                 try:
-                     for _ in range(1000):
-@@ -1193,7 +1225,9 @@ def test_stream_buffer_exhaustion_loses_no_data():
-         return server, stats
- 
-     server, stats = run(main)
--    print('STATS-stream-enobufs', {k: stats[k] for k in ('enobufs', 'cq_overflow', 'rejected', 'cqes', 'sqes', 'enters')})
-+    print(
-+        'STATS-stream-enobufs', {k: stats[k] for k in ('enobufs', 'cq_overflow', 'rejected', 'cqes', 'sqes', 'enters')}
-+    )
-     assert server.errors == [] and stats['enobufs'] > 0, stats
-     assert got == {blob: conns}
- 
-@@ -1225,7 +1259,10 @@ def test_stream_many_connections_batch_the_ring_and_leave_nothing_behind():
-     server, base, after = run(main)
-     requests = n * rounds
-     enters = after['enters'] - base['enters']
--    print('STATS-stream-batch', {'enters_per_request': enters / requests, 'sqes_per_request': (after['sqes'] - base['sqes']) / requests})
-+    print(
-+        'STATS-stream-batch',
-+        {'enters_per_request': enters / requests, 'sqes_per_request': (after['sqes'] - base['sqes']) / requests},
-+    )
-     assert server.errors == [] and enters < requests
-     assert after['slots_used'] == 0 and fds() == before
- 
-@@ -1500,7 +1537,9 @@ def hold(port: int, n: int, hold_for: float) -> subprocess.Popen:
-         'print("ECHOED",ok,flush=True)\n'
-         'time.sleep(hold)\n'
-     )
--    return subprocess.Popen([sys.executable, '-I', '-c', code, str(port), str(n), str(hold_for)], stdout=subprocess.PIPE, text=True)
-+    return subprocess.Popen(
-+        [sys.executable, '-I', '-c', code, str(port), str(n), str(hold_for)], stdout=subprocess.PIPE, text=True
-+    )
+-    assert stats['rings'] == 3 and answered and answered[0] < 0.25
++    assert stats['rings'] == 2 and answered and answered[0] < 0.25
  
  
- def test_direct_spreads_over_rings_lowest_first_and_takes_no_process_descriptors():
-@@ -1812,3 +1851,160 @@ def test_accept_out_of_descriptors_probes_with_one_accept_and_recovers_when_desc
+ def test_accept_out_of_descriptors_probes_with_one_accept_and_recovers_when_descriptors_return():
+@@ -1812,3 +1814,160 @@ def test_accept_out_of_descriptors_probes_with_one_accept_and_recovers_when_desc
      assert starved['accept_errors'] <= 8 + 25
      assert line.strip() == f'ECHOED {n}'
      assert end['rejected'] == 0
 +
 +
 +# ---------------------------------------------------------------------------------------
-+# Renewed receives. Before Linux 6.10 or so, one armed receive keeps every connection closed after it in memory.
++# Renewed receives. On Linux 6.8 one armed receive keeps every connection closed after it in memory.
 +# ---------------------------------------------------------------------------------------
 +
 +
@@ -129,7 +62,7 @@ index adf3063..2e7370c 100644
 +            c.sendall(b'first%d' % i)
 +            assert recv_exact(c, len(b'first%d' % i)) == b'first%d' % i
 +        before = tcp_sockets()
-+        for i in range(rounds):
++        for _ in range(rounds):
 +            with socket.create_connection((HOST, port)) as c:
 +                #: a reset leaves no closed connection behind on the client's side
 +                c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))

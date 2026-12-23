@@ -91,7 +91,7 @@ index 94f1a19..613f0aa 100644
              }
              r.maybe_free(slot);
 diff --git i/src/uring/mod.rs w/src/uring/mod.rs
-index cbcc5a5..41c9b20 100644
+index cbcc5a5..842d565 100644
 --- i/src/uring/mod.rs
 +++ w/src/uring/mod.rs
 @@ -68,6 +68,9 @@ const MAX_RINGS: u32 = 16;
@@ -108,7 +108,7 @@ index cbcc5a5..41c9b20 100644
      //: rings after the first are entered once per pass, only when they have entries to submit or
      //  deferred work (the kernel flags it), and never make the pass skip its wait
      lazy_rings: bool,
-+    //: Before Linux 6.10 or so, an entry on a direct descriptor keeps every descriptor closed after it was
++    //: On Linux 6.8 (but not 7.0) an entry on a direct descriptor keeps every descriptor closed after it was
 +    //  submitted in memory, about 4 KB each, until the entry completes. A receive can last as long as its
 +    //  connection, so after this many closes the receives armed before them are cancelled and armed again.
 +    //  Zero never renews.
